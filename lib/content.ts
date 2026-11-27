@@ -15,6 +15,16 @@ export interface StepItem {
   bubble: string[];
 }
 
+export interface CraftPrincipleItem {
+  id: 'confirm' | 'tongue' | 'counter';
+  number: string;
+  tabLabel: string;
+  title: string;
+  description: string;
+  practiceLabel: string;
+  practiceDetail: string;
+}
+
 export const SITE_CONTENT = {
   brand: {
     name: 'Before the Cut',
@@ -98,13 +108,56 @@ export const SITE_CONTENT = {
   about: {
     id: 'about-flowerx',
     kicker: 'India Runs on Voice Hackathon',
-    heading: 'Meet FlowerX',
+    kickerMeta: 'Built by FlowerX',
+    headingLead: 'Meet FlowerX.',
+    headingAccent: 'Before a single cut is made.',
     paragraphs: [
-      'We’re FlowerX, a team building for the India Runs on Voice hackathon. Our idea started with a simple question. What happens when AI mishears the one detail that matters?',
-      'We’re designing voice interactions that give people a clear chance to review and correct what they said. Our next step is a dashboard where you can save work on your phone and pick it up on your computer.',
+      'We’re FlowerX, building Before the Cut for the India Runs on Voice hackathon. The project began at busy tailoring counters, watching how one misheard measurement or forgotten change can cost an entire garment.',
+      'Instead of asking shops to type through complex forms, we design voice-first handoffs that let customers speak naturally while giving tailors a clear, confirmed record before scissors ever touch cloth.',
     ],
-    plannedNoteLabel: 'Planned next step',
-    plannedNoteValue: 'Cross-device dashboard (phone to computer)',
+    ctaLabel: 'Open shop workspace',
+    ctaHref: '/sign-in',
+    folioLabel: 'Craft principles',
+    principles: [
+      {
+        id: 'confirm',
+        number: '01',
+        tabLabel: 'Confirm first',
+        title: 'Confirm every change before cutting',
+        description:
+          'Every alteration becomes a plain ticket both customer and tailor can verify in seconds. Whenever an instruction is corrected later, the earlier approval clears automatically until the new detail is confirmed.',
+        practiceLabel: 'At the bench',
+        practiceDetail:
+          'Stale approvals can never slip past a revised measurement or finish.',
+      },
+      {
+        id: 'tongue',
+        number: '02',
+        tabLabel: 'Any tongue',
+        title: 'Speak naturally across six languages',
+        description:
+          'Customers and tailors often speak different languages during a busy counter rush. Before the Cut turns natural spoken requests into the tailor’s preferred language so subtle instructions stay intact.',
+        practiceLabel: 'At the counter',
+        practiceDetail:
+          'Designed for Tamil, Hindi, Malayalam, Telugu, Kannada, and Bengali handoffs.',
+      },
+      {
+        id: 'counter',
+        number: '03',
+        tabLabel: 'Built to stay',
+        title: 'Made for the counter and cutting table',
+        description:
+          'Paper chits fade and verbal promises get lost between drop-off and stitching. Each ticket saves directly to your private shop queue so work started on a phone opens cleanly at the bench.',
+        practiceLabel: 'Across devices',
+        practiceDetail:
+          'One live shop queue with full revision history from intake to pickup.',
+      },
+    ] satisfies CraftPrincipleItem[],
+    groundingNotes: [
+      '4 Chennai shops',
+      '6 Indian languages',
+      'Human confirmation before every cut',
+    ],
   },
   footer: {
     tagline:
