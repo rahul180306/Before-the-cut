@@ -1,4 +1,5 @@
-import { ArrowDown } from 'lucide-react';
+import Link from 'next/link';
+import { ArrowDown, ArrowRight } from 'lucide-react';
 import { AboutFlowerX } from '@/components/AboutFlowerX';
 import { Footer } from '@/components/Footer';
 import { Header } from '@/components/Header';
@@ -47,10 +48,22 @@ export default function HomePage() {
                   {hero.supportingCopy}
                 </p>
 
-                <div className="pt-1">
+                <div className="flex flex-wrap items-center gap-3.5 pt-1">
+                  <Link
+                    href="/sign-in"
+                    className="fx-focus group inline-flex items-center justify-center gap-2.5 rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-ink)] px-6 py-3.5 xl:px-7 xl:py-4 text-[15px] xl:text-[16px] font-semibold text-[var(--fx-cream)] whitespace-nowrap shrink-0 transition-all duration-150 hover:-translate-y-0.5 hover:bg-[#2A2724] hover:shadow-[3px_3px_0_0_var(--fx-gold)] active:translate-y-0"
+                  >
+                    <span>Open workspace</span>
+                    <ArrowRight
+                      className="h-4 w-4 transition-transform duration-150 group-hover:translate-x-0.5"
+                      strokeWidth={2.2}
+                      aria-hidden="true"
+                    />
+                  </Link>
+
                   <a
                     href={hero.ctaHref}
-                    className="fx-focus group inline-flex items-center justify-center gap-2.5 rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-ink)] px-6 py-3.5 xl:px-7 xl:py-4 text-[15px] xl:text-[16px] font-semibold text-[var(--fx-cream)] whitespace-nowrap shrink-0 transition-all duration-150 hover:-translate-y-0.5 hover:bg-[#2A2724] hover:shadow-[3px_3px_0_0_var(--fx-gold)] active:translate-y-0"
+                    className="fx-focus group inline-flex items-center justify-center gap-2.5 rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-cream-card)] px-6 py-3.5 xl:px-7 xl:py-4 text-[15px] xl:text-[16px] font-semibold text-[var(--fx-ink)] whitespace-nowrap shrink-0 transition-all duration-150 hover:-translate-y-0.5 hover:bg-[var(--fx-lilac)] fx-editorial-shadow-xs active:translate-y-0"
                   >
                     <span>{hero.ctaLabel}</span>
                     <ArrowDown

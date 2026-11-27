@@ -56,7 +56,16 @@ export function VoiceIllustration() {
 
   useEffect(() => {
     if (paused) return;
-    const t = setInterval(() => setIndex((i) => (i + 1) % SPEAKERS.length), 3200);
+    const t = setInterval(() => {
+      setIndex((i) => {
+        const nextIndex = (i + 1) % SPEAKERS.length;
+        const nextActive = SPEAKERS[nextIndex] ?? SPEAKERS[0];
+        setListener((current) =>
+          current.id === nextActive.id ? pickListener(nextActive.id) : current
+        );
+        return nextIndex;
+      });
+    }, 3200);
     return () => clearInterval(t);
   }, [paused]);
 
@@ -65,10 +74,6 @@ export function VoiceIllustration() {
     const t = setInterval(shuffleListener, 4700);
     return () => clearInterval(t);
   }, [paused, shuffleListener]);
-
-  useEffect(() => {
-    setListener((current) => (current.id === active.id ? pickListener(active.id) : current));
-  }, [active.id]);
 
   const captionPrefix =
     understoodSlip.caption.split('·')[0]?.trim() ?? 'Understood';

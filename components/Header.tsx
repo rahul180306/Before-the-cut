@@ -1,4 +1,5 @@
 import Image from 'next/image';
+import Link from 'next/link';
 import beforeTheCutLogo from '@/Before the Cut logo lockup.png';
 import { SITE_CONTENT } from '@/lib/content';
 
@@ -22,7 +23,7 @@ export function Header() {
 
         <nav
           aria-label="Primary"
-          className="flex items-center gap-4 sm:gap-8 xl:gap-10 shrink-0"
+          className="flex items-center gap-4 sm:gap-6 xl:gap-9 shrink-0"
         >
           {SITE_CONTENT.header.navLinks.map((item) => (
             <a
@@ -33,6 +34,13 @@ export function Header() {
               {item.label}
             </a>
           ))}
+
+          <Link
+            href="/sign-in"
+            className="fx-focus hidden sm:inline-flex items-center justify-center rounded-[7px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-cream-card)] px-3.5 py-2 text-[13px] sm:text-sm font-semibold text-[var(--fx-ink)] whitespace-nowrap shrink-0 transition-all duration-150 hover:-translate-y-0.5 hover:bg-[var(--fx-lilac)] fx-editorial-shadow-xs active:translate-y-0"
+          >
+            Open workspace
+          </Link>
         </nav>
       </div>
     </header>
