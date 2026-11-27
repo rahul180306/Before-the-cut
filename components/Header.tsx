@@ -1,0 +1,40 @@
+import Image from 'next/image';
+import beforeTheCutLogo from '@/Before the Cut logo lockup.png';
+import { SITE_CONTENT } from '@/lib/content';
+
+export function Header() {
+  return (
+    <header className="w-full border-b border-[var(--fx-ink-line)] bg-[var(--fx-cream)]">
+      <div className="mx-auto flex max-w-[1160px] items-center justify-between gap-3 sm:gap-4 px-4 sm:px-8 lg:px-10 h-16 sm:h-[72px]">
+        <a
+          href={SITE_CONTENT.brand.homeHref}
+          aria-label="Before the Cut — Back to top"
+          className="fx-focus inline-flex items-center shrink-0 py-1 transition-opacity duration-150 hover:opacity-85"
+        >
+          <Image
+            src={beforeTheCutLogo}
+            alt="Before the Cut"
+            priority
+            referrerPolicy="no-referrer"
+            className="h-10 sm:h-11 md:h-12 w-auto object-contain"
+          />
+        </a>
+
+        <nav
+          aria-label="Primary"
+          className="flex items-center gap-4 sm:gap-8 shrink-0"
+        >
+          {SITE_CONTENT.header.navLinks.map((item) => (
+            <a
+              key={item.href}
+              href={item.href}
+              className="fx-focus relative py-2.5 text-[13px] sm:text-sm font-medium text-[var(--fx-ink)] whitespace-nowrap shrink-0 transition-colors duration-150 hover:text-[var(--fx-ink-muted)] after:absolute after:left-0 after:right-0 after:bottom-1.5 after:h-[1.5px] after:bg-[var(--fx-ink)] after:origin-left after:scale-x-0 after:transition-transform after:duration-200 hover:after:scale-x-100"
+            >
+              {item.label}
+            </a>
+          ))}
+        </nav>
+      </div>
+    </header>
+  );
+}
