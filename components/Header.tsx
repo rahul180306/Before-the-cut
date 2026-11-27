@@ -17,13 +17,13 @@ export function Header() {
             alt="Before the Cut"
             priority
             referrerPolicy="no-referrer"
-            className="h-14 sm:h-16 md:h-[68px] xl:h-[76px] w-auto object-contain"
+            className="h-11 max-w-[152px] sm:h-16 sm:max-w-none md:h-[68px] xl:h-[76px] w-auto object-contain"
           />
         </a>
 
         <nav
           aria-label="Primary"
-          className="flex items-center gap-4 sm:gap-6 xl:gap-9 shrink-0"
+          className="flex items-center gap-3 sm:gap-6 xl:gap-9 shrink-0"
         >
           {SITE_CONTENT.header.navLinks.map((item) => (
             <a

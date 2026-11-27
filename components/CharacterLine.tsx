@@ -1,6 +1,7 @@
 'use client';
 
 import { useState } from 'react';
+import Image from 'next/image';
 const t1 = { url: '/assets/characters/t1.png' };
 const t2 = { url: '/assets/characters/t2.png' };
 const t3 = { url: '/assets/characters/t3.png' };
@@ -38,7 +39,11 @@ export function CharacterLine() {
   const [active, setActive] = useState<number | null>(null);
 
   return (
-    <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 flex justify-center overflow-hidden pt-10">
+    <div
+      role="group"
+      aria-label="Illustrated tailors and customers"
+      className="absolute inset-x-0 bottom-0 z-10 flex justify-start overflow-x-auto overflow-y-hidden overscroll-x-contain pt-10 [scrollbar-width:thin] min-[860px]:justify-center"
+    >
       <div
         className="pointer-events-auto flex w-full min-w-[860px] flex-none items-stretch"
         style={{ aspectRatio: String(TOTAL_RATIO) }}
@@ -53,12 +58,15 @@ export function CharacterLine() {
               aria-pressed={on}
               onClick={() => setActive(on ? null : i)}
               style={{ flexGrow: c.w / c.h, flexBasis: 0 }}
-              className={`fx-focus relative min-w-0 origin-bottom transition-transform duration-300 ease-out [-webkit-tap-highlight-color:transparent] hover:z-10 hover:-translate-y-3 hover:scale-110 ${on ? 'z-10 -translate-y-3 scale-110' : ''}`}
+              className={`fx-focus relative min-w-0 origin-bottom transition-transform duration-300 ease-out motion-reduce:transition-none [-webkit-tap-highlight-color:transparent] hover:z-10 hover:-translate-y-3 hover:scale-110 ${on ? 'z-10 -translate-y-3 scale-110' : ''}`}
             >
-              <img
+              <Image
                 src={c.src.url}
                 alt=""
-                loading="lazy"
+                width={c.w}
+                height={c.h}
+                sizes="(max-width: 860px) 84px, 10vw"
+                referrerPolicy="no-referrer"
                 className="block h-full w-full object-cover object-bottom pointer-events-none"
               />
             </button>

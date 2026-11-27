@@ -32,7 +32,7 @@ export default function HomePage() {
           {/* Hero Section — 2 columns on desktop, stacked headline-first on mobile */}
           <section
             aria-labelledby="hero-headline"
-            className="mx-auto max-w-[1600px] px-4 sm:px-8 lg:px-12 xl:px-14 pt-12 pb-20 sm:pt-16 sm:pb-24 lg:pt-20 lg:pb-28 xl:pt-24 xl:pb-32"
+            className="mx-auto max-w-[1600px] px-4 sm:px-8 lg:px-12 xl:px-14 pt-12 pb-28 sm:pt-16 sm:pb-32 lg:pt-20 lg:pb-36 xl:pt-24 xl:pb-40"
           >
             <div className="grid grid-cols-1 items-center gap-12 lg:grid-cols-12 lg:gap-14 xl:gap-20">
               {/* Left column: Headline, supporting copy, primary CTA */}

@@ -1,19 +1,16 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
+import Image from 'next/image';
 import { motion, useMotionValue, useScroll, useTransform, useReducedMotion, type MotionValue } from 'motion/react';
 import { SITE_CONTENT, type StepItem } from '@/lib/content';
-const measure = { url: '/assets/steps/measure.png' };
-const translate = { url: '/assets/steps/translate.png' };
-const ticket = { url: '/assets/steps/ticket.png' };
-const stitch = { url: '/assets/steps/stitch.png' };
 import { Reveal } from './MotionWrapper';
 
-const IMAGES: Record<StepItem['id'], string> = {
-  measure: measure.url,
-  translate: translate.url,
-  ticket: ticket.url,
-  stitch: stitch.url,
+const IMAGES: Record<StepItem['id'], { url: string; w: number; h: number }> = {
+  measure: { url: '/assets/steps/measure.png', w: 1122, h: 1402 },
+  translate: { url: '/assets/steps/translate.png', w: 1122, h: 1402 },
+  ticket: { url: '/assets/steps/ticket.png', w: 1312, h: 1199 },
+  stitch: { url: '/assets/steps/stitch.png', w: 1122, h: 1402 },
 };
 
 function useIsDesktop() {
@@ -35,11 +32,15 @@ function StepPanel({ step, progress, index, total }: { step: StepItem; progress?
   const near = (v: number) => Math.max(0, 1 - Math.abs(v - center) / 0.3);
   const opacity = useTransform(source, (v) => 0.35 + 0.65 * near(v));
   const y = useTransform(source, (v) => 40 * (1 - near(v)));
+  const asset = IMAGES[step.id];
   const img = (
-    <img
-      src={IMAGES[step.id]}
+    <Image
+      src={asset.url}
       alt={step.imageAlt}
-      loading="lazy"
+      width={asset.w}
+      height={asset.h}
+      sizes="(max-width: 1024px) 92vw, 44vw"
+      referrerPolicy="no-referrer"
       className="h-full max-h-[60vh] w-auto max-w-full object-contain"
     />
   );
@@ -75,7 +76,7 @@ function StepPanel({ step, progress, index, total }: { step: StepItem; progress?
 }
 
 function StepBubble({ step }: { step: StepItem }) {
-  const base = 'absolute -right-2 bottom-6 lg:-right-10 max-w-[240px] rounded-2xl border border-[var(--fx-ink)]/15 bg-[var(--fx-cream-card)] p-3 shadow-lg text-[var(--fx-ink)]';
+  const base = 'absolute right-0 bottom-4 sm:-right-2 sm:bottom-6 lg:-right-10 max-w-[min(240px,calc(100vw-3rem))] rounded-2xl border border-[var(--fx-ink)]/15 bg-[var(--fx-cream-card)] p-3 shadow-lg text-[var(--fx-ink)]';
   const item = (i: number) => ({ initial: { opacity: 0, y: 8 }, whileInView: { opacity: 1, y: 0 }, viewport: { once: false }, transition: { delay: 0.25 + i * 0.3 } });
   if (step.id === 'translate') {
     return (
@@ -134,12 +135,12 @@ function HorizontalSteps() {
         <div className="mx-auto w-full max-w-[1600px] px-12 xl:px-14">
           <div className="flex flex-col items-start gap-6 lg:flex-row lg:items-center lg:gap-16">
             <div className="shrink-0"><Heading /></div>
-            <div className="relative ml-10 mr-20 h-[3px] w-full flex-1 self-center rounded bg-[var(--fx-ink)]/15">
+            <div className="relative ml-10 mr-24 xl:mr-28 h-[3px] w-full flex-1 self-center rounded bg-[var(--fx-ink)]/15">
               <motion.div style={{ width: bar }} className="absolute inset-y-0 left-0 rounded bg-[var(--fx-ink)]" />
               {steps.map((s, i) => (
                 <div key={s.id} style={{ left: `${(i / (steps.length - 1)) * 100}%` }} className="absolute top-1/2 flex -translate-x-1/2 -translate-y-[7px] flex-col items-center">
                   <span className="h-3.5 w-3.5 rounded-full border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-gold)]" />
-                  <span className="mt-2 whitespace-nowrap text-[12px] font-semibold text-[var(--fx-ink)]">{s.number} · {s.title}</span>
+                  <span className="mt-2 whitespace-nowrap text-[11px] xl:text-[12px] font-semibold text-[var(--fx-ink)]">{s.number} · {s.title}</span>
                 </div>
               ))}
             </div>
@@ -168,7 +169,7 @@ export function HowItWorks() {
       {horizontal ? (
         <HorizontalSteps />
       ) : (
-        <div className="mx-auto max-w-[1600px] px-4 sm:px-8 py-20 sm:py-24">
+        <div className="mx-auto max-w-[1600px] overflow-x-clip px-4 sm:px-8 py-20 sm:py-24">
           <Reveal><div className="mb-12"><Heading /></div></Reveal>
           <ol className="space-y-20">
             {steps.map((step, i) => (

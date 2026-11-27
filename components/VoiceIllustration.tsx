@@ -45,18 +45,39 @@ export function VoiceIllustration() {
   void languageDirection;
   void spokenSlip;
 
-  const [index, setIndex] = useState(0);
+  const [pair, setPair] = useState<{ index: number; listener: Listener }>({
+    index: 0,
+    listener: SPEAKERS[1],
+  });
   const [paused, setPaused] = useState(false);
-  const [listener, setListener] = useState<Listener>(SPEAKERS[1]);
-  const active = SPEAKERS[index] ?? SPEAKERS[0];
+  const active = SPEAKERS[pair.index] ?? SPEAKERS[0];
+  const listener = pair.listener;
 
   const shuffleListener = useCallback(() => {
-    setListener((current) => pickListener(active.id, current.id));
-  }, [active.id]);
+    setPair((current) => {
+      const currentSpeaker = SPEAKERS[current.index] ?? SPEAKERS[0];
+      return {
+        ...current,
+        listener: pickListener(currentSpeaker.id, current.listener.id),
+      };
+    });
+  }, []);
 
   useEffect(() => {
     if (paused) return;
-    const t = setInterval(() => setIndex((i) => (i + 1) % SPEAKERS.length), 3200);
+    const t = setInterval(() => {
+      setPair((current) => {
+        const nextIndex = (current.index + 1) % SPEAKERS.length;
+        const nextActive = SPEAKERS[nextIndex] ?? SPEAKERS[0];
+        return {
+          index: nextIndex,
+          listener:
+            current.listener.id === nextActive.id
+              ? pickListener(nextActive.id)
+              : current.listener,
+        };
+      });
+    }, 3200);
     return () => clearInterval(t);
   }, [paused]);
 
@@ -65,10 +86,6 @@ export function VoiceIllustration() {
     const t = setInterval(shuffleListener, 4700);
     return () => clearInterval(t);
   }, [paused, shuffleListener]);
-
-  useEffect(() => {
-    setListener((current) => (current.id === active.id ? pickListener(active.id) : current));
-  }, [active.id]);
 
   const captionPrefix =
     understoodSlip.caption.split('·')[0]?.trim() ?? 'Understood';

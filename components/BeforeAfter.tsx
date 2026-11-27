@@ -48,13 +48,13 @@ function Card({ side, good, progress, reduced }: { side: Side; good: boolean; pr
           </span>
         ))}
       </div>
-      <div className="mt-6 flex items-center justify-between gap-4">
+      <div className="mt-6 flex flex-wrap items-center justify-between gap-3 sm:gap-4">
         <p className="text-[16px] font-semibold text-[var(--fx-ink)]">{side.outcome}</p>
         <motion.span
           initial={false}
           animate={stampOn ? { opacity: 1, scale: 1, rotate: good ? -6 : 8 } : { opacity: 0, scale: 1.8, rotate: 0 }}
           transition={{ type: 'spring', stiffness: 380, damping: 18 }}
-          className="shrink-0 rounded-md border-[3px] px-3 py-1 font-serif text-[22px] font-bold tracking-[0.08em]"
+          className="shrink-0 rounded-md border-[3px] px-3 py-1 font-serif text-[18px] sm:text-[22px] font-bold tracking-[0.08em]"
           style={{ borderColor: accent, color: good ? 'var(--fx-ink)' : accent, background: good ? 'color-mix(in oklab, var(--fx-gold) 25%, transparent)' : 'transparent' }}
         >
           {side.stamp}
