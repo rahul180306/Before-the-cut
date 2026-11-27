@@ -1,0 +1,848 @@
+'use client';
+
+import React, { useCallback, useEffect, useState } from 'react';
+import Link from 'next/link';
+import {
+  AlertTriangle,
+  ArrowLeft,
+  CalendarClock,
+  Check,
+  CheckCircle2,
+  Clock,
+  History,
+  Loader2,
+  Pencil,
+  RefreshCw,
+} from 'lucide-react';
+import { useAuth } from './AuthProvider';
+import { ProtectedWorkspaceShell } from './ProtectedWorkspaceShell';
+import {
+  addTicketRevision,
+  confirmTicketRevision,
+  getTicketDetail,
+  markTicketCompleted,
+} from '@/lib/ticket-store';
+import {
+  formatPickupDeadlineDisplay,
+  formatShopTimestamp,
+  sanitizeAlterationFields,
+  StaleRevisionError,
+  toDatetimeLocalValue,
+  type RevisionStatus,
+  type TicketDetail,
+  type TicketStatus,
+} from '@/lib/types';
+
+function ticketStatusStyle(status: TicketStatus): string {
+  switch (status) {
+    case 'Ready for work':
+      return 'border-[var(--fx-ink)] bg-[#DDF4DF] text-[#173A1D]';
+    case 'Awaiting confirmation':
+      return 'border-[var(--fx-ink)] bg-[var(--fx-gold)]/75 text-[var(--fx-ink)]';
+    case 'Draft':
+      return 'border-[var(--fx-ink)] bg-[var(--fx-lilac)] text-[var(--fx-ink)]';
+    case 'Completed':
+      return 'border-[var(--fx-ink)]/40 bg-[#EAE6DC] text-[var(--fx-ink-muted)]';
+  }
+}
+
+function revisionStatusStyle(status: RevisionStatus): string {
+  switch (status) {
+    case 'Confirmed':
+      return 'border-[var(--fx-ink)] bg-[#DDF4DF] text-[#173A1D]';
+    case 'Awaiting confirmation':
+      return 'border-[var(--fx-ink)] bg-[var(--fx-gold)]/75 text-[var(--fx-ink)]';
+    case 'Superseded':
+      return 'border-[var(--fx-ink)]/35 bg-[#EAE6DC] text-[var(--fx-ink-muted)]';
+    case 'Draft':
+      return 'border-[var(--fx-ink)] bg-[var(--fx-lilac)] text-[var(--fx-ink)]';
+  }
+}
+
+function TicketDetailInner({ ticketId }: { ticketId: string }) {
+  const { shop } = useAuth();
+
+  const [detail, setDetail] = useState<TicketDetail | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [notFound, setNotFound] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+
+  const [actionBusy, setActionBusy] = useState<'confirm' | 'correct' | 'complete' | 'refresh' | null>(null);
+  const [staleConflictMessage, setStaleConflictMessage] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [actionSuccess, setActionSuccess] = useState<string | null>(null);
+
+  // Correction form state
+  const [correcting, setCorrecting] = useState(false);
+  const [editGarment, setEditGarment] = useState('');
+  const [editAlteration, setEditAlteration] = useState('');
+  const [editAmount, setEditAmount] = useState('');
+  const [editUnit, setEditUnit] = useState('');
+  const [editMethod, setEditMethod] = useState('');
+  const [editPickup, setEditPickup] = useState('');
+  const [editNotes, setEditNotes] = useState('');
+
+  const populateCorrectionForm = useCallback((loaded: TicketDetail) => {
+    const f = loaded.ticket.latestFields;
+    setEditGarment(f.garment || loaded.ticket.garment || '');
+    setEditAlteration(f.alteration || '');
+    setEditAmount(f.measurement || '');
+    setEditUnit(f.unit || 'inch');
+    setEditMethod(f.method || '');
+    setEditPickup(toDatetimeLocalValue(f.pickupDeadline || loaded.ticket.pickupDeadline));
+    setEditNotes(f.notes || '');
+  }, []);
+
+  const loadTicket = useCallback(
+    async (isManualRefresh = false) => {
+      if (!shop) return;
+      if (isManualRefresh) {
+        setActionBusy('refresh');
+      } else {
+        setLoading(true);
+      }
+      setLoadError(null);
+
+      try {
+        const result = await getTicketDetail('firebase', shop.shopId, ticketId);
+        if (!result) {
+          setNotFound(true);
+          setDetail(null);
+        } else {
+          setNotFound(false);
+          setDetail(result);
+          populateCorrectionForm(result);
+        }
+      } catch (err) {
+        setLoadError(
+          err instanceof Error
+            ? err.message
+            : 'Unable to load this ticket from Firestore.'
+        );
+      } finally {
+        setLoading(false);
+        setActionBusy(null);
+      }
+    },
+    [shop, ticketId, populateCorrectionForm]
+  );
+
+  const activeShopId = shop?.shopId ?? null;
+
+  useEffect(() => {
+    if (!activeShopId) return;
+    let cancelled = false;
+
+    getTicketDetail('firebase', activeShopId, ticketId)
+      .then((result) => {
+        if (cancelled) return;
+        setLoadError(null);
+        if (!result) {
+          setNotFound(true);
+          setDetail(null);
+        } else {
+          setNotFound(false);
+          setDetail(result);
+          populateCorrectionForm(result);
+        }
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setLoadError(
+          err instanceof Error
+            ? err.message
+            : 'Unable to load this ticket from Firestore.'
+        );
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setLoading(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeShopId, ticketId, populateCorrectionForm]);
+
+  if (!shop) return null;
+
+  if (loading) {
+    return (
+      <div
+        role="status"
+        className="mx-auto flex max-w-[1160px] flex-col items-center justify-center px-4 py-20 text-center"
+      >
+        <Loader2 className="h-6 w-6 animate-spin text-[var(--fx-ink)]" aria-hidden="true" />
+        <p className="mt-3 text-sm font-semibold text-[var(--fx-ink-muted)]">
+          Loading ticket details...
+        </p>
+      </div>
+    );
+  }
+
+  if (notFound) {
+    return (
+      <div className="mx-auto max-w-[820px] px-4 py-14 sm:px-8">
+        <div className="rounded-[12px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-cream-card)] p-8 text-center fx-editorial-shadow-sm">
+          <h1 className="text-xl font-extrabold text-[var(--fx-ink)]">
+            Ticket not found
+          </h1>
+          <p className="mt-2 text-sm text-[var(--fx-ink-muted)]">
+            This ticket does not exist under your signed-in shop ({shop.shopCode}).
+          </p>
+          <Link
+            href="/dashboard"
+            className="fx-focus mt-5 inline-flex items-center gap-2 rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-ink)] px-5 py-2.5 text-sm font-bold text-[var(--fx-cream)]"
+          >
+            <ArrowLeft className="h-4 w-4" aria-hidden="true" />
+            <span>Back to dashboard</span>
+          </Link>
+        </div>
+      </div>
+    );
+  }
+
+  if (loadError || !detail) {
+    return (
+      <div className="mx-auto max-w-[820px] px-4 py-14 sm:px-8">
+        <div
+          role="alert"
+          className="rounded-[12px] border-[1.5px] border-red-700 bg-red-50 p-6 text-sm font-semibold text-red-900"
+        >
+          <p>Could not load ticket: {loadError || 'Unknown error'}</p>
+          <button
+            type="button"
+            onClick={() => void loadTicket(false)}
+            className="mt-4 inline-flex items-center gap-1.5 rounded-[7px] border border-red-800 bg-white px-4 py-2 text-xs font-bold text-red-900"
+          >
+            Retry
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  const { ticket, revisions } = detail;
+  // Revisions are sorted descending by revisionNumber
+  const currentRevision = revisions[0] ?? null;
+  const previousRevision = revisions[1] ?? null;
+  const viewedRevisionNumber = ticket.latestRevisionNumber;
+  const isConfirmedAtViewed =
+    ticket.confirmedRevisionNumber === viewedRevisionNumber &&
+    (ticket.status === 'Ready for work' || ticket.status === 'Completed');
+
+  const handleConfirmViewedRevision = async () => {
+    setActionBusy('confirm');
+    setActionError(null);
+    setActionSuccess(null);
+    setStaleConflictMessage(null);
+
+    try {
+      const updated = await confirmTicketRevision(
+        'firebase',
+        shop.shopId,
+        ticket.ticketId,
+        viewedRevisionNumber
+      );
+      setDetail(updated);
+      populateCorrectionForm(updated);
+      setActionSuccess(`Confirmed Revision #${viewedRevisionNumber}. Ticket is now Ready for work.`);
+    } catch (err) {
+      if (err instanceof StaleRevisionError) {
+        setStaleConflictMessage(
+          `Confirmation of Revision #${err.attemptedRevisionNumber} was rejected because Revision #${err.latestRevisionNumber} was saved in another session. Review the previous and current instructions below before confirming Revision #${err.latestRevisionNumber}.`
+        );
+        // Reload fresh state so owner immediately sees previous + current instructions
+        try {
+          const fresh = await getTicketDetail('firebase', shop.shopId, ticket.ticketId);
+          if (fresh) {
+            setDetail(fresh);
+            populateCorrectionForm(fresh);
+          }
+        } catch {
+          // Keep conflict banner visible even if follow-up refresh fails
+        }
+      } else {
+        setActionError(
+          err instanceof Error ? err.message : 'Unable to confirm this revision.'
+        );
+      }
+    } finally {
+      setActionBusy(null);
+    }
+  };
+
+  const handleSaveCorrection = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editGarment.trim() || !editAlteration.trim() || !editAmount.trim() || !editMethod.trim()) {
+      setActionError('Please fill in garment, alteration, amount, and method to save a correction.');
+      return;
+    }
+
+    setActionBusy('correct');
+    setActionError(null);
+    setActionSuccess(null);
+    setStaleConflictMessage(null);
+
+    const fields = sanitizeAlterationFields({
+      garment: editGarment,
+      alteration: editAlteration,
+      measurement: editAmount,
+      unit: editUnit,
+      method: editMethod,
+      pickupDeadline: editPickup ? new Date(editPickup).toISOString() : '',
+      preservedPhrases: [],
+      notes: editNotes,
+    });
+
+    const summary = `${fields.garment} · ${fields.alteration} · ${fields.measurement} ${fields.unit} · ${fields.method}`.trim();
+
+    try {
+      const updated = await addTicketRevision('firebase', shop.shopId, ticket.ticketId, {
+        ownerLanguage: 'en',
+        customerLanguage: 'en',
+        spokenLanguage: 'en',
+        translatedLanguage: 'en',
+        originalTranscript: summary,
+        translatedText: summary,
+        fields,
+        instructionAt: new Date().toISOString(),
+      });
+      setDetail(updated);
+      populateCorrectionForm(updated);
+      setCorrecting(false);
+      setActionSuccess(
+        `Saved Revision #${updated.ticket.latestRevisionNumber}. Any earlier approval has been invalidated — review and confirm Revision #${updated.ticket.latestRevisionNumber}.`
+      );
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : 'Could not save correction.'
+      );
+    } finally {
+      setActionBusy(null);
+    }
+  };
+
+  const handleMarkCompleted = async () => {
+    setActionBusy('complete');
+    setActionError(null);
+    setActionSuccess(null);
+
+    try {
+      await markTicketCompleted('firebase', shop.shopId, ticket.ticketId);
+      const fresh = await getTicketDetail('firebase', shop.shopId, ticket.ticketId);
+      if (fresh) {
+        setDetail(fresh);
+        populateCorrectionForm(fresh);
+      }
+      setActionSuccess('Ticket marked completed.');
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : 'Unable to mark ticket completed.'
+      );
+    } finally {
+      setActionBusy(null);
+    }
+  };
+
+  const referenceLabel =
+    ticket.customerReference || ticket.customerName || 'Walk-in customer';
+
+  return (
+    <div className="mx-auto max-w-[1160px] px-4 py-8 sm:px-8 sm:py-10 lg:px-12 space-y-7">
+      {/* Top breadcrumb + refresh */}
+      <div className="flex items-center justify-between gap-4">
+        <Link
+          href="/dashboard"
+          className="fx-focus inline-flex items-center gap-1.5 text-sm font-semibold text-[var(--fx-ink-muted)] hover:text-[var(--fx-ink)]"
+        >
+          <ArrowLeft className="h-4 w-4" aria-hidden="true" />
+          <span>Back to dashboard</span>
+        </Link>
+
+        <button
+          type="button"
+          disabled={actionBusy !== null}
+          onClick={() => void loadTicket(true)}
+          className="fx-focus inline-flex items-center gap-1.5 rounded-[7px] border-[1.5px] border-[var(--fx-ink)]/35 bg-[var(--fx-cream-card)] px-3 py-1.5 text-xs font-bold text-[var(--fx-ink)] hover:border-[var(--fx-ink)] disabled:opacity-55"
+        >
+          <RefreshCw
+            className={`h-3.5 w-3.5 ${actionBusy === 'refresh' ? 'animate-spin' : ''}`}
+            aria-hidden="true"
+          />
+          <span>Refresh</span>
+        </button>
+      </div>
+
+      {/* Ticket title & status bar */}
+      <div className="flex flex-col gap-4 border-b border-[var(--fx-ink-line)] pb-6 sm:flex-row sm:items-end sm:justify-between">
+        <div>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <span className="font-mono text-base sm:text-lg font-extrabold tabular-nums text-[var(--fx-ink)]">
+              {ticket.ticketNumber}
+            </span>
+            <span
+              className={`inline-block rounded-[6px] border px-2.5 py-0.5 text-xs font-bold ${ticketStatusStyle(
+                ticket.status
+              )}`}
+            >
+              {ticket.status}
+            </span>
+            <span className="text-xs font-semibold tabular-nums text-[var(--fx-ink-muted)]">
+              Viewing Rev #{viewedRevisionNumber}
+            </span>
+          </div>
+          <h1 className="mt-2 text-[26px] sm:text-[34px] font-extrabold tracking-[-0.03em] leading-[1.1] text-[var(--fx-ink)]">
+            {ticket.garment}
+          </h1>
+          <p className="mt-1 text-sm text-[var(--fx-ink-muted)]">
+            Customer reference: <strong className="text-[var(--fx-ink)]">{referenceLabel}</strong>
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2.5">
+          {ticket.status !== 'Completed' && (
+            <button
+              type="button"
+              onClick={() => {
+                setActionError(null);
+                setCorrecting((prev) => !prev);
+              }}
+              className="fx-focus inline-flex items-center gap-2 rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-cream-card)] px-4 py-2.5 text-sm font-bold text-[var(--fx-ink)] whitespace-nowrap hover:bg-[var(--fx-lilac)]"
+            >
+              <Pencil className="h-4 w-4" aria-hidden="true" />
+              <span>{correcting ? 'Close correction form' : 'Add correction'}</span>
+            </button>
+          )}
+
+          {!isConfirmedAtViewed && ticket.status !== 'Completed' && (
+            <button
+              type="button"
+              disabled={actionBusy !== null}
+              onClick={() => void handleConfirmViewedRevision()}
+              className="fx-focus inline-flex items-center gap-2 rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-ink)] px-5 py-2.5 text-sm font-bold text-[var(--fx-cream)] whitespace-nowrap transition-all hover:-translate-y-0.5 hover:shadow-[3px_3px_0_0_var(--fx-gold)] disabled:opacity-55"
+            >
+              {actionBusy === 'confirm' ? (
+                <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+              ) : (
+                <Check className="h-4 w-4 text-[var(--fx-gold)]" strokeWidth={2.5} aria-hidden="true" />
+              )}
+              <span>Confirm Revision #{viewedRevisionNumber}</span>
+            </button>
+          )}
+
+          {ticket.status === 'Ready for work' && isConfirmedAtViewed && (
+            <button
+              type="button"
+              disabled={actionBusy !== null}
+              onClick={() => void handleMarkCompleted()}
+              className="fx-focus inline-flex items-center gap-2 rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-[#DDF4DF] px-4 py-2.5 text-sm font-bold text-[#173A1D] whitespace-nowrap disabled:opacity-55"
+            >
+              {actionBusy === 'complete' ? (
+                <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+              ) : (
+                <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
+              )}
+              <span>Mark completed</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Stale confirmation conflict banner */}
+      {staleConflictMessage && (
+        <div
+          role="alert"
+          className="flex items-start gap-3 rounded-[12px] border-[1.5px] border-red-800 bg-red-50 p-4 sm:p-5 text-sm text-red-950 fx-editorial-shadow-xs"
+        >
+          <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-red-700" aria-hidden="true" />
+          <div className="space-y-1">
+            <p className="font-extrabold">Stale confirmation rejected</p>
+            <p className="leading-relaxed">{staleConflictMessage}</p>
+          </div>
+        </div>
+      )}
+
+      {actionError && (
+        <div
+          role="alert"
+          className="rounded-[10px] border-[1.5px] border-red-700 bg-red-50 px-4 py-3 text-sm font-semibold text-red-900"
+        >
+          {actionError}
+        </div>
+      )}
+
+      {actionSuccess && (
+        <div
+          role="status"
+          className="rounded-[10px] border-[1.5px] border-[var(--fx-ink)] bg-[#DDF4DF] px-4 py-3 text-sm font-semibold text-[#173A1D]"
+        >
+          {actionSuccess}
+        </div>
+      )}
+
+      {/* Previous vs. Current Instruction Comparison (shown whenever a correction exists) */}
+      {previousRevision && currentRevision && (
+        <section
+          aria-labelledby="comparison-heading"
+          className="rounded-[14px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-cream-card)] overflow-hidden fx-editorial-shadow-sm"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-lilac)] px-5 py-3">
+            <h2 id="comparison-heading" className="text-sm font-extrabold text-[var(--fx-ink)]">
+              Previous vs. current instruction
+            </h2>
+            <span className="text-xs font-semibold tabular-nums text-[var(--fx-ink)]/80">
+              Rev #{previousRevision.revisionNumber} → Rev #{currentRevision.revisionNumber}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 divide-y divide-[var(--fx-ink-line)] md:grid-cols-2 md:divide-x md:divide-y-0">
+            <div className="p-5 bg-[var(--fx-cream)]/60">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs font-bold text-[var(--fx-ink-muted)]">
+                  Previous · Rev #{previousRevision.revisionNumber}
+                </p>
+                <span
+                  className={`rounded-[5px] border px-2 py-0.5 text-[11px] font-bold ${revisionStatusStyle(
+                    previousRevision.status
+                  )}`}
+                >
+                  {previousRevision.status}
+                </span>
+              </div>
+              <p className="mt-2.5 text-[15px] font-semibold leading-relaxed text-[var(--fx-ink-muted)] line-through decoration-[var(--fx-ink)]/45">
+                {previousRevision.instructionSummary}
+              </p>
+              <p className="mt-2 text-xs tabular-nums text-[var(--fx-ink-muted)]">
+                Captured: {formatShopTimestamp(previousRevision.instructionAt, shop.timezone)}
+              </p>
+            </div>
+
+            <div className="p-5">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs font-bold text-[var(--fx-ink)]">
+                  Current · Rev #{currentRevision.revisionNumber}
+                </p>
+                <span
+                  className={`rounded-[5px] border px-2 py-0.5 text-[11px] font-bold ${revisionStatusStyle(
+                    currentRevision.status
+                  )}`}
+                >
+                  {currentRevision.status}
+                </span>
+              </div>
+              <p className="mt-2.5 text-[16px] font-extrabold leading-relaxed text-[var(--fx-ink)]">
+                {currentRevision.instructionSummary}
+              </p>
+              <p className="mt-2 text-xs tabular-nums text-[var(--fx-ink-muted)]">
+                Captured: {formatShopTimestamp(currentRevision.instructionAt, shop.timezone)}
+              </p>
+            </div>
+          </div>
+
+          {currentRevision.changes.length > 0 && (
+            <div className="border-t border-[var(--fx-ink-line)] bg-[var(--fx-cream)]/40 px-5 py-3.5">
+              <p className="text-xs font-bold text-[var(--fx-ink-muted)] mb-2">
+                Changed details
+              </p>
+              <ul className="space-y-1.5 text-sm">
+                {currentRevision.changes.map((change) => (
+                  <li key={change.field} className="flex flex-wrap items-baseline gap-x-2">
+                    <span className="font-bold text-[var(--fx-ink)]">{change.label}:</span>
+                    <del className="text-[var(--fx-ink-muted)]">{change.before}</del>
+                    <span aria-hidden="true" className="text-[var(--fx-ink-muted)]">→</span>
+                    <ins className="no-underline rounded-[4px] border border-[var(--fx-ink)] bg-[var(--fx-gold)]/75 px-1.5 py-0.5 text-xs font-extrabold text-[var(--fx-ink)]">
+                      {change.after}
+                    </ins>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* Inline Correction Form */}
+      {correcting && ticket.status !== 'Completed' && (
+        <section
+          aria-labelledby="correction-form-heading"
+          className="rounded-[14px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-cream-card)] p-5 sm:p-7 fx-editorial-shadow"
+        >
+          <div className="border-b border-[var(--fx-ink-line)] pb-4">
+            <h2 id="correction-form-heading" className="text-lg font-extrabold text-[var(--fx-ink)]">
+              Save correction (creates Revision #{ticket.latestRevisionNumber + 1})
+            </h2>
+            <p className="mt-1 text-xs sm:text-sm text-[var(--fx-ink-muted)]">
+              Saving keeps Revision #{ticket.latestRevisionNumber} in history and atomically invalidates any earlier approval until the new revision is confirmed.
+            </p>
+          </div>
+
+          <form onSubmit={handleSaveCorrection} className="mt-5 space-y-5">
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <div>
+                <label htmlFor="corr-garment" className="block text-xs font-bold text-[var(--fx-ink)]">
+                  Garment
+                </label>
+                <input
+                  id="corr-garment"
+                  type="text"
+                  required
+                  maxLength={100}
+                  value={editGarment}
+                  onChange={(e) => setEditGarment(e.target.value)}
+                  className="fx-focus mt-1 w-full rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-white px-3.5 py-2 text-sm font-medium text-[var(--fx-ink)]"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="corr-alteration" className="block text-xs font-bold text-[var(--fx-ink)]">
+                  Alteration
+                </label>
+                <input
+                  id="corr-alteration"
+                  type="text"
+                  required
+                  maxLength={200}
+                  value={editAlteration}
+                  onChange={(e) => setEditAlteration(e.target.value)}
+                  className="fx-focus mt-1 w-full rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-white px-3.5 py-2 text-sm font-medium text-[var(--fx-ink)]"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+              <div>
+                <label htmlFor="corr-amount" className="block text-xs font-bold text-[var(--fx-ink)]">
+                  Amount
+                </label>
+                <input
+                  id="corr-amount"
+                  type="text"
+                  required
+                  maxLength={60}
+                  value={editAmount}
+                  onChange={(e) => setEditAmount(e.target.value)}
+                  className="fx-focus mt-1 w-full rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-white px-3.5 py-2 text-sm font-medium text-[var(--fx-ink)]"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="corr-unit" className="block text-xs font-bold text-[var(--fx-ink)]">
+                  Unit
+                </label>
+                <input
+                  id="corr-unit"
+                  type="text"
+                  maxLength={32}
+                  value={editUnit}
+                  onChange={(e) => setEditUnit(e.target.value)}
+                  className="fx-focus mt-1 w-full rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-white px-3.5 py-2 text-sm font-medium text-[var(--fx-ink)]"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="corr-pickup" className="block text-xs font-bold text-[var(--fx-ink)]">
+                  Pickup deadline (optional)
+                </label>
+                <input
+                  id="corr-pickup"
+                  type="datetime-local"
+                  value={editPickup}
+                  onChange={(e) => setEditPickup(e.target.value)}
+                  className="fx-focus mt-1 w-full rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-white px-3.5 py-2 text-sm font-medium text-[var(--fx-ink)]"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <div>
+                <label htmlFor="corr-method" className="block text-xs font-bold text-[var(--fx-ink)]">
+                  Method / finish
+                </label>
+                <input
+                  id="corr-method"
+                  type="text"
+                  required
+                  maxLength={140}
+                  value={editMethod}
+                  onChange={(e) => setEditMethod(e.target.value)}
+                  className="fx-focus mt-1 w-full rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-white px-3.5 py-2 text-sm font-medium text-[var(--fx-ink)]"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="corr-notes" className="block text-xs font-bold text-[var(--fx-ink)]">
+                  Notes (optional)
+                </label>
+                <input
+                  id="corr-notes"
+                  type="text"
+                  maxLength={300}
+                  value={editNotes}
+                  onChange={(e) => setEditNotes(e.target.value)}
+                  className="fx-focus mt-1 w-full rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-white px-3.5 py-2 text-sm font-medium text-[var(--fx-ink)]"
+                />
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-end gap-2.5 pt-2">
+              <button
+                type="button"
+                onClick={() => setCorrecting(false)}
+                className="fx-focus rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-transparent px-4 py-2 text-sm font-semibold text-[var(--fx-ink)]"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={actionBusy !== null}
+                className="fx-focus inline-flex items-center gap-2 rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-ink)] px-5 py-2.5 text-sm font-bold text-[var(--fx-cream)] disabled:opacity-55"
+              >
+                {actionBusy === 'correct' && (
+                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                )}
+                <span>Save Revision #{ticket.latestRevisionNumber + 1}</span>
+              </button>
+            </div>
+          </form>
+        </section>
+      )}
+
+      {/* Current Instruction Details + Separate Timestamps */}
+      <section
+        aria-labelledby="current-details-heading"
+        className="rounded-[14px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-cream-card)] overflow-hidden fx-editorial-shadow-xs"
+      >
+        <div className="h-1.5 w-full border-b border-[var(--fx-ink)] bg-[var(--fx-gold)]" aria-hidden="true" />
+        <div className="p-5 sm:p-7 space-y-5">
+          <div className="flex flex-wrap items-baseline justify-between gap-2">
+            <h2 id="current-details-heading" className="text-base font-extrabold text-[var(--fx-ink)]">
+              Current instruction (Rev #{ticket.latestRevisionNumber})
+            </h2>
+            <span className="text-xs font-semibold text-[var(--fx-ink-muted)]">
+              {isConfirmedAtViewed
+                ? `Confirmed on Rev #${ticket.confirmedRevisionNumber}`
+                : 'Not yet confirmed'}
+            </span>
+          </div>
+
+          <p className="text-lg sm:text-xl font-extrabold leading-snug text-[var(--fx-ink)]">
+            {ticket.latestInstructionSummary}
+          </p>
+
+          <dl className="grid grid-cols-1 gap-4 border-t border-[var(--fx-ink-line)] pt-5 sm:grid-cols-2 lg:grid-cols-4 text-sm">
+            <div>
+              <dt className="text-xs font-semibold text-[var(--fx-ink-muted)]">Garment</dt>
+              <dd className="mt-1 font-bold text-[var(--fx-ink)]">
+                {ticket.latestFields.garment || ticket.garment}
+              </dd>
+            </div>
+            <div>
+              <dt className="text-xs font-semibold text-[var(--fx-ink-muted)]">Alteration</dt>
+              <dd className="mt-1 font-bold text-[var(--fx-ink)]">
+                {ticket.latestFields.alteration || '—'}
+              </dd>
+            </div>
+            <div>
+              <dt className="text-xs font-semibold text-[var(--fx-ink-muted)]">Amount &amp; unit</dt>
+              <dd className="mt-1 font-bold text-[var(--fx-ink)]">
+                {[ticket.latestFields.measurement, ticket.latestFields.unit]
+                  .filter(Boolean)
+                  .join(' ') || '—'}
+              </dd>
+            </div>
+            <div>
+              <dt className="text-xs font-semibold text-[var(--fx-ink-muted)]">Method / finish</dt>
+              <dd className="mt-1 font-bold text-[var(--fx-ink)]">
+                {ticket.latestFields.method || '—'}
+              </dd>
+            </div>
+          </dl>
+
+          {ticket.latestFields.notes && (
+            <div className="border-t border-[var(--fx-ink-line)] pt-4 text-sm">
+              <span className="text-xs font-semibold text-[var(--fx-ink-muted)]">Notes: </span>
+              <span className="font-medium text-[var(--fx-ink)]">{ticket.latestFields.notes}</span>
+            </div>
+          )}
+
+          {/* Clearly separated instruction timestamp & pickup deadline */}
+          <div className="grid grid-cols-1 gap-3 border-t border-[var(--fx-ink-line)] pt-4 sm:grid-cols-2 text-xs sm:text-sm">
+            <div className="flex items-center gap-2 tabular-nums">
+              <Clock className="h-4 w-4 shrink-0 text-[var(--fx-ink-muted)]" aria-hidden="true" />
+              <span className="text-[var(--fx-ink-muted)]">Instruction captured:</span>
+              <strong className="text-[var(--fx-ink)]">
+                {formatShopTimestamp(ticket.instructionAt, shop.timezone)}
+              </strong>
+            </div>
+            <div className="flex items-center gap-2 tabular-nums">
+              <CalendarClock className="h-4 w-4 shrink-0 text-[var(--fx-ink-muted)]" aria-hidden="true" />
+              <span className="text-[var(--fx-ink-muted)]">Pickup deadline:</span>
+              <strong className="text-[var(--fx-ink)]">
+                {ticket.pickupDeadline
+                  ? formatPickupDeadlineDisplay(ticket.pickupDeadline, shop.timezone)
+                  : 'Not set'}
+              </strong>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Immutable Revision History */}
+      <section aria-labelledby="history-heading" className="space-y-3.5">
+        <div className="flex items-center gap-2">
+          <History className="h-4 w-4 text-[var(--fx-ink)]" aria-hidden="true" />
+          <h2 id="history-heading" className="text-base font-extrabold text-[var(--fx-ink)]">
+            Revision history ({revisions.length})
+          </h2>
+        </div>
+
+        <ol className="space-y-3">
+          {revisions.map((rev) => (
+            <li
+              key={rev.revisionId}
+              className="rounded-[12px] border-[1.5px] border-[var(--fx-ink)]/80 bg-[var(--fx-cream-card)] p-4 sm:p-5"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5">
+                  <span className="font-mono text-xs font-extrabold tabular-nums text-[var(--fx-ink)]">
+                    Rev #{rev.revisionNumber}
+                  </span>
+                  <span
+                    className={`rounded-[5px] border px-2 py-0.5 text-[11px] font-bold ${revisionStatusStyle(
+                      rev.status
+                    )}`}
+                  >
+                    {rev.status}
+                  </span>
+                </div>
+                <span className="text-xs tabular-nums text-[var(--fx-ink-muted)]">
+                  Captured {formatShopTimestamp(rev.instructionAt, shop.timezone)}
+                </span>
+              </div>
+
+              <p className="mt-2.5 text-sm sm:text-[15px] font-bold text-[var(--fx-ink)]">
+                {rev.instructionSummary}
+              </p>
+
+              {rev.confirmedAt && (
+                <p className="mt-1.5 text-xs tabular-nums text-[var(--fx-ink-muted)]">
+                  Previously confirmed at {formatShopTimestamp(rev.confirmedAt, shop.timezone)}
+                </p>
+              )}
+            </li>
+          ))}
+        </ol>
+      </section>
+    </div>
+  );
+}
+
+export function TicketDetailClient({ ticketId }: { ticketId: string }) {
+  return (
+    <ProtectedWorkspaceShell>
+      <TicketDetailInner ticketId={ticketId} />
+    </ProtectedWorkspaceShell>
+  );
+}

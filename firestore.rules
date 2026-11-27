@@ -1,0 +1,335 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isShopOwner(shopId) {
+      return isSignedIn() && isValidId(shopId) && request.auth.uid == shopId;
+    }
+
+    function isValidLanguage(lang) {
+      return lang is string && (lang == 'en' || lang == 'ta');
+    }
+
+    function isValidTicketStatus(status) {
+      return status is string && (
+        status == 'Draft' ||
+        status == 'Awaiting confirmation' ||
+        status == 'Ready for work' ||
+        status == 'Completed'
+      );
+    }
+
+    function isValidRevisionStatus(status) {
+      return status is string && (
+        status == 'Draft' ||
+        status == 'Awaiting confirmation' ||
+        status == 'Confirmed' ||
+        status == 'Superseded'
+      );
+    }
+
+    function isValidShop(data, shopId) {
+      return data.keys().hasAll([
+          'shopId',
+          'shopCode',
+          'shopName',
+          'ownerName',
+          'timezone',
+          'defaultOwnerLanguage',
+          'defaultCustomerLanguage',
+          'nextTicketSequence',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'shopId',
+          'shopCode',
+          'shopName',
+          'ownerName',
+          'ownerEmail',
+          'timezone',
+          'defaultOwnerLanguage',
+          'defaultCustomerLanguage',
+          'nextTicketSequence',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.shopId == shopId
+        && data.shopCode is string && data.shopCode.size() >= 12 && data.shopCode.size() <= 24
+        && data.shopCode.matches('^BTC-SHOP-[A-Z0-9]{4,8}$')
+        && data.shopName is string && data.shopName.size() >= 1 && data.shopName.size() <= 80
+        && data.ownerName is string && data.ownerName.size() >= 1 && data.ownerName.size() <= 80
+        && (!('ownerEmail' in data) || (data.ownerEmail is string && data.ownerEmail.size() <= 120))
+        && data.timezone is string && data.timezone.size() >= 1 && data.timezone.size() <= 64
+        && isValidLanguage(data.defaultOwnerLanguage)
+        && isValidLanguage(data.defaultCustomerLanguage)
+        && data.nextTicketSequence is int && data.nextTicketSequence >= 1 && data.nextTicketSequence <= 999999
+        && data.createdAt is string && data.createdAt.size() <= 64
+        && data.updatedAt is string && data.updatedAt.size() <= 64;
+    }
+
+    function isValidTicket(data, shopId, ticketId) {
+      return data.keys().hasAll([
+          'ticketId',
+          'shopId',
+          'ticketNumber',
+          'garment',
+          'status',
+          'ownerLanguage',
+          'customerLanguage',
+          'latestInstructionSummary',
+          'latestConfirmedInstruction',
+          'latestFields',
+          'latestRevisionNumber',
+          'confirmedRevisionNumber',
+          'instructionAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ticketId',
+          'shopId',
+          'ticketNumber',
+          'customerName',
+          'customerReference',
+          'garment',
+          'status',
+          'ownerLanguage',
+          'customerLanguage',
+          'latestInstructionSummary',
+          'latestConfirmedInstruction',
+          'latestFields',
+          'latestRevisionNumber',
+          'confirmedRevisionNumber',
+          'instructionAt',
+          'pickupDeadline',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.ticketId == ticketId
+        && data.shopId == shopId
+        && data.ticketNumber is string && data.ticketNumber.size() >= 8 && data.ticketNumber.size() <= 16
+        && data.ticketNumber.matches('^BTC-[0-9]{4,6}$')
+        && (!('customerName' in data) || (data.customerName is string && data.customerName.size() <= 100))
+        && (!('customerReference' in data) || (data.customerReference is string && data.customerReference.size() <= 60))
+        && data.garment is string && data.garment.size() <= 100
+        && isValidTicketStatus(data.status)
+        && isValidLanguage(data.ownerLanguage)
+        && isValidLanguage(data.customerLanguage)
+        && data.latestInstructionSummary is string && data.latestInstructionSummary.size() <= 600
+        && data.latestConfirmedInstruction is string && data.latestConfirmedInstruction.size() <= 600
+        && data.latestFields is map
+        && data.latestRevisionNumber is int && data.latestRevisionNumber >= 1 && data.latestRevisionNumber <= 1000
+        && data.confirmedRevisionNumber is int && data.confirmedRevisionNumber >= 0 && data.confirmedRevisionNumber <= data.latestRevisionNumber
+        && ((data.status != 'Ready for work' && data.status != 'Completed') || data.confirmedRevisionNumber == data.latestRevisionNumber)
+        && data.instructionAt is string && data.instructionAt.size() >= 1 && data.instructionAt.size() <= 64
+        && (!('pickupDeadline' in data) || (data.pickupDeadline is string && data.pickupDeadline.size() <= 64))
+        && data.createdAt is string && data.createdAt.size() <= 64
+        && data.updatedAt is string && data.updatedAt.size() <= 64;
+    }
+
+    function isValidRevision(data, shopId, ticketId, revisionId) {
+      return data.keys().hasAll([
+          'revisionId',
+          'revisionNumber',
+          'ticketId',
+          'shopId',
+          'spokenLanguage',
+          'translatedLanguage',
+          'originalTranscript',
+          'translatedText',
+          'instructionSummary',
+          'fields',
+          'changes',
+          'missingFields',
+          'instructionAt',
+          'status',
+          'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'revisionId',
+          'revisionNumber',
+          'ticketId',
+          'shopId',
+          'spokenLanguage',
+          'translatedLanguage',
+          'originalTranscript',
+          'translatedText',
+          'instructionSummary',
+          'fields',
+          'changes',
+          'missingFields',
+          'instructionAt',
+          'status',
+          'confirmedAt',
+          'createdAt'
+        ])
+        && data.revisionId == revisionId
+        && data.shopId == shopId
+        && data.ticketId == ticketId
+        && data.revisionNumber is int && data.revisionNumber >= 1 && data.revisionNumber <= 1000
+        && isValidLanguage(data.spokenLanguage)
+        && isValidLanguage(data.translatedLanguage)
+        && data.originalTranscript is string && data.originalTranscript.size() <= 2000
+        && data.translatedText is string && data.translatedText.size() <= 2000
+        && data.instructionSummary is string && data.instructionSummary.size() <= 600
+        && data.fields is map
+        && data.changes is list && data.changes.size() <= 16
+        && data.missingFields is list && data.missingFields.size() <= 12
+        && data.instructionAt is string && data.instructionAt.size() >= 1 && data.instructionAt.size() <= 64
+        && isValidRevisionStatus(data.status)
+        && (!('confirmedAt' in data) || (data.confirmedAt is string && data.confirmedAt.size() <= 64))
+        && data.createdAt is string && data.createdAt.size() <= 64;
+    }
+
+    function isValidTurn(data, shopId, ticketId, turnId) {
+      return data.keys().hasAll([
+          'turnId',
+          'ticketId',
+          'shopId',
+          'speaker',
+          'sourceLanguage',
+          'targetLanguage',
+          'originalText',
+          'translatedText',
+          'revisionNumber',
+          'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'turnId',
+          'ticketId',
+          'shopId',
+          'speaker',
+          'sourceLanguage',
+          'targetLanguage',
+          'originalText',
+          'translatedText',
+          'revisionNumber',
+          'createdAt'
+        ])
+        && data.turnId == turnId
+        && data.ticketId == ticketId
+        && data.shopId == shopId
+        && (data.speaker == 'owner' || data.speaker == 'customer')
+        && isValidLanguage(data.sourceLanguage)
+        && isValidLanguage(data.targetLanguage)
+        && data.originalText is string && data.originalText.size() <= 2000
+        && data.translatedText is string && data.translatedText.size() <= 2000
+        && data.revisionNumber is int && data.revisionNumber >= 1 && data.revisionNumber <= 1000
+        && data.createdAt is string && data.createdAt.size() <= 64;
+    }
+
+    match /shops/{shopId} {
+      allow get: if isShopOwner(shopId);
+      allow list: if false;
+      allow create: if isShopOwner(shopId)
+        && isValidShop(request.resource.data, shopId);
+      allow update: if isShopOwner(shopId)
+        && isValidShop(request.resource.data, shopId)
+        && request.resource.data.shopId == resource.data.shopId
+        && request.resource.data.shopCode == resource.data.shopCode
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.nextTicketSequence >= resource.data.nextTicketSequence
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'shopName',
+          'ownerName',
+          'ownerEmail',
+          'timezone',
+          'defaultOwnerLanguage',
+          'defaultCustomerLanguage',
+          'nextTicketSequence',
+          'updatedAt'
+        ]);
+      allow delete: if false;
+
+      match /tickets/{ticketId} {
+        allow get: if isShopOwner(shopId) && isValidId(ticketId);
+        allow list: if isShopOwner(shopId);
+        allow create: if isShopOwner(shopId)
+          && isValidId(ticketId)
+          && isValidTicket(request.resource.data, shopId, ticketId)
+          && request.resource.data.latestRevisionNumber == 1;
+        allow update: if isShopOwner(shopId)
+          && isValidId(ticketId)
+          && resource.data.status != 'Completed'
+          && isValidTicket(request.resource.data, shopId, ticketId)
+          && request.resource.data.ticketId == resource.data.ticketId
+          && request.resource.data.shopId == resource.data.shopId
+          && request.resource.data.ticketNumber == resource.data.ticketNumber
+          && request.resource.data.createdAt == resource.data.createdAt
+          && (
+            // Action 1: Save a new correction revision (atomically invalidates prior approval)
+            (
+              request.resource.data.latestRevisionNumber == resource.data.latestRevisionNumber + 1
+              && request.resource.data.status == 'Awaiting confirmation'
+              && request.resource.data.confirmedRevisionNumber == 0
+              && request.resource.data.latestConfirmedInstruction == ''
+            )
+            ||
+            // Action 2: Confirm the exact latest revision (rejects stale confirmations)
+            (
+              request.resource.data.latestRevisionNumber == resource.data.latestRevisionNumber
+              && request.resource.data.status == 'Ready for work'
+              && request.resource.data.confirmedRevisionNumber == resource.data.latestRevisionNumber
+            )
+            ||
+            // Action 3: Mark a confirmed ticket completed
+            (
+              resource.data.status == 'Ready for work'
+              && request.resource.data.latestRevisionNumber == resource.data.latestRevisionNumber
+              && request.resource.data.confirmedRevisionNumber == resource.data.latestRevisionNumber
+              && request.resource.data.status == 'Completed'
+            )
+          );
+        allow delete: if false;
+
+        match /revisions/{revisionId} {
+          allow get: if isShopOwner(shopId) && isValidId(ticketId) && isValidId(revisionId);
+          allow list: if isShopOwner(shopId) && isValidId(ticketId);
+          allow create: if isShopOwner(shopId)
+            && isValidId(ticketId)
+            && isValidId(revisionId)
+            && isValidRevision(request.resource.data, shopId, ticketId, revisionId);
+          allow update: if isShopOwner(shopId)
+            && isValidId(ticketId)
+            && isValidId(revisionId)
+            && isValidRevision(request.resource.data, shopId, ticketId, revisionId)
+            && request.resource.data.revisionId == resource.data.revisionId
+            && request.resource.data.revisionNumber == resource.data.revisionNumber
+            && request.resource.data.ticketId == resource.data.ticketId
+            && request.resource.data.shopId == resource.data.shopId
+            && request.resource.data.originalTranscript == resource.data.originalTranscript
+            && request.resource.data.translatedText == resource.data.translatedText
+            && request.resource.data.instructionSummary == resource.data.instructionSummary
+            && request.resource.data.instructionAt == resource.data.instructionAt
+            && request.resource.data.createdAt == resource.data.createdAt
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'confirmedAt']);
+          allow delete: if false;
+        }
+
+        match /turns/{turnId} {
+          allow get: if isShopOwner(shopId) && isValidId(ticketId) && isValidId(turnId);
+          allow list: if isShopOwner(shopId) && isValidId(ticketId);
+          allow create: if isShopOwner(shopId)
+            && isValidId(ticketId)
+            && isValidId(turnId)
+            && isValidTurn(request.resource.data, shopId, ticketId, turnId);
+          allow update, delete: if false;
+        }
+      }
+    }
+  }
+}

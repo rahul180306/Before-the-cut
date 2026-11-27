@@ -1,0 +1,1080 @@
+'use client';
+
+import {
+  collection,
+  doc,
+  getDoc,
+  getDocs,
+  onSnapshot,
+  orderBy,
+  query,
+  runTransaction,
+  updateDoc,
+  type Unsubscribe,
+} from 'firebase/firestore';
+import { getFirebaseServices, handleFirestoreError, OperationType } from './firebase';
+import {
+  buildInitialShopProfile,
+  buildInstructionSummary,
+  clampText,
+  computeFieldChanges,
+  detectMissingFields,
+  formatTicketNumber,
+  getShopTimezone,
+  sanitizeAlterationFields,
+  validateConfirmationAttempt,
+  type AlterationFields,
+  type ConversationTurnRecord,
+  type ShopProfile,
+  type SupportedLanguage,
+  type TicketDetail,
+  type TicketRecord,
+  type TicketRevisionRecord,
+  type TicketStatus,
+} from './types';
+
+export type StorageMode = 'firebase' | 'preview';
+
+const PREVIEW_STORAGE_KEY = 'btc_preview_workspace_v1';
+
+interface PreviewStoreState {
+  shop: ShopProfile;
+  tickets: Record<string, TicketRecord>;
+  revisions: Record<string, TicketRevisionRecord[]>;
+  turns: Record<string, ConversationTurnRecord[]>;
+}
+
+const previewListeners = new Set<() => void>();
+
+function notifyPreviewListeners() {
+  for (const listener of previewListeners) {
+    listener();
+  }
+}
+
+function createDefaultPreviewState(): PreviewStoreState {
+  const now = new Date();
+  const earlier = new Date(now.getTime() - 1000 * 60 * 95).toISOString();
+  const pickup = new Date(now.getTime() + 1000 * 60 * 60 * 24 * 2).toISOString();
+  const shopId = 'preview-shop-owner';
+
+  const shop: ShopProfile = {
+    shopId,
+    shopCode: 'BTC-SHOP-DEMO',
+    shopName: 'Kaveri Bespoke Tailors',
+    ownerName: 'Ananya Sundaram',
+    ownerEmail: 'preview@beforethecut.local',
+    timezone: getShopTimezone(),
+    defaultOwnerLanguage: 'en',
+    defaultCustomerLanguage: 'ta',
+    nextTicketSequence: 18,
+    createdAt: earlier,
+    updatedAt: earlier,
+  };
+
+  const sampleFields: AlterationFields = {
+    garment: 'Silk saree blouse',
+    alteration: 'Shorten both sleeves',
+    measurement: '1/2',
+    unit: 'inch',
+    method: 'Hem with hand stitch, keep lining intact',
+    pickupDeadline: pickup,
+    preservedPhrases: ['both sleeves', 'half an inch'],
+    notes: 'Preview sample ticket',
+  };
+
+  const ticketId = 'btc-0017';
+  const summary = buildInstructionSummary(sampleFields);
+
+  const sampleTicket: TicketRecord = {
+    ticketId,
+    shopId,
+    ticketNumber: 'BTC-0017',
+    customerName: 'Meenakshi R.',
+    customerReference: 'Walk-in #42',
+    garment: sampleFields.garment,
+    status: 'Ready for work',
+    ownerLanguage: 'en',
+    customerLanguage: 'ta',
+    latestInstructionSummary: summary,
+    latestConfirmedInstruction: summary,
+    latestFields: sampleFields,
+    latestRevisionNumber: 1,
+    confirmedRevisionNumber: 1,
+    instructionAt: earlier,
+    pickupDeadline: pickup,
+    createdAt: earlier,
+    updatedAt: earlier,
+  };
+
+  const sampleRev: TicketRevisionRecord = {
+    revisionId: 'rev-0001',
+    revisionNumber: 1,
+    ticketId,
+    shopId,
+    spokenLanguage: 'ta',
+    translatedLanguage: 'en',
+    originalTranscript: 'ரெண்டு கையிலும் அரை இன்ச் குறைச்சு ஹெம் பண்ணி கொடுங்க.',
+    translatedText: 'Please shorten both sleeves by half an inch and hem them.',
+    instructionSummary: summary,
+    fields: sampleFields,
+    changes: [],
+    missingFields: [],
+    instructionAt: earlier,
+    status: 'Confirmed',
+    confirmedAt: earlier,
+    createdAt: earlier,
+  };
+
+  const sampleTurn: ConversationTurnRecord = {
+    turnId: 'turn-0001',
+    ticketId,
+    shopId,
+    speaker: 'customer',
+    sourceLanguage: 'ta',
+    targetLanguage: 'en',
+    originalText: sampleRev.originalTranscript,
+    translatedText: sampleRev.translatedText,
+    revisionNumber: 1,
+    createdAt: earlier,
+  };
+
+  return {
+    shop,
+    tickets: { [ticketId]: sampleTicket },
+    revisions: { [ticketId]: [sampleRev] },
+    turns: { [ticketId]: [sampleTurn] },
+  };
+}
+
+function readPreviewState(): PreviewStoreState {
+  if (typeof window === 'undefined') {
+    return createDefaultPreviewState();
+  }
+  try {
+    const raw = window.localStorage.getItem(PREVIEW_STORAGE_KEY);
+    if (!raw) {
+      const initial = createDefaultPreviewState();
+      window.localStorage.setItem(PREVIEW_STORAGE_KEY, JSON.stringify(initial));
+      return initial;
+    }
+    const parsed = JSON.parse(raw) as PreviewStoreState;
+    if (!parsed?.shop?.shopId || !parsed.tickets) {
+      const initial = createDefaultPreviewState();
+      window.localStorage.setItem(PREVIEW_STORAGE_KEY, JSON.stringify(initial));
+      return initial;
+    }
+    return parsed;
+  } catch {
+    return createDefaultPreviewState();
+  }
+}
+
+function writePreviewState(state: PreviewStoreState): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(PREVIEW_STORAGE_KEY, JSON.stringify(state));
+    notifyPreviewListeners();
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+const inFlightShopSetup = new Map<string, Promise<ShopProfile>>();
+
+export { buildInitialShopProfile };
+
+export async function ensureShopProfile(
+  mode: StorageMode,
+  user: { uid: string; displayName?: string | null; email?: string | null }
+): Promise<ShopProfile> {
+  if (mode === 'preview') {
+    return readPreviewState().shop;
+  }
+
+  const existingPromise = inFlightShopSetup.get(user.uid);
+  if (existingPromise) {
+    return existingPromise;
+  }
+
+  const run = (async (): Promise<ShopProfile> => {
+    const services = getFirebaseServices();
+    if (!services) {
+      throw new Error('Firebase services are not configured.');
+    }
+
+    const shopPath = `shops/${user.uid}`;
+    const shopRef = doc(services.db, 'shops', user.uid);
+
+    // 1. Fast path: returning owner or reload — pure read, zero writes, preserves shopCode & nextTicketSequence
+    try {
+      const existing = await getDoc(shopRef);
+      if (existing.exists()) {
+        return existing.data() as ShopProfile;
+      }
+    } catch (error) {
+      handleFirestoreError(error, OperationType.GET, shopPath);
+    }
+
+    // 2. First-time creation inside a transaction so concurrent tabs/retries never turn a create into an update
+    try {
+      return await runTransaction(services.db, async (tx) => {
+        const snap = await tx.get(shopRef);
+        if (snap.exists()) {
+          return snap.data() as ShopProfile;
+        }
+        const profile = buildInitialShopProfile({
+          uid: user.uid,
+          displayName: user.displayName,
+        });
+        tx.set(shopRef, profile);
+        return profile;
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.CREATE, shopPath);
+    }
+  })();
+
+  inFlightShopSetup.set(user.uid, run);
+  try {
+    return await run;
+  } finally {
+    if (inFlightShopSetup.get(user.uid) === run) {
+      inFlightShopSetup.delete(user.uid);
+    }
+  }
+}
+
+export async function updateShopProfile(
+  mode: StorageMode,
+  shopId: string,
+  updates: {
+    shopName: string;
+    ownerName: string;
+    timezone?: string;
+    defaultOwnerLanguage?: SupportedLanguage;
+    defaultCustomerLanguage?: SupportedLanguage;
+  }
+): Promise<ShopProfile> {
+  const cleanShopName = clampText(updates.shopName, 80) || 'Tailoring Studio';
+  const cleanOwnerName = clampText(updates.ownerName, 80) || 'Shop Owner';
+  const now = new Date().toISOString();
+
+  if (mode === 'preview') {
+    const state = readPreviewState();
+    state.shop = {
+      ...state.shop,
+      shopName: cleanShopName,
+      ownerName: cleanOwnerName,
+      timezone: updates.timezone ? clampText(updates.timezone, 64) : state.shop.timezone,
+      defaultOwnerLanguage: updates.defaultOwnerLanguage ?? state.shop.defaultOwnerLanguage,
+      defaultCustomerLanguage: updates.defaultCustomerLanguage ?? state.shop.defaultCustomerLanguage,
+      updatedAt: now,
+    };
+    writePreviewState(state);
+    return state.shop;
+  }
+
+  const services = getFirebaseServices();
+  if (!services) {
+    throw new Error('Firebase services are not configured.');
+  }
+
+  const shopPath = `shops/${shopId}`;
+  const shopRef = doc(services.db, 'shops', shopId);
+  try {
+    const snap = await getDoc(shopRef);
+    if (!snap.exists()) {
+      throw new Error('Shop profile not found.');
+    }
+    const existing = snap.data() as ShopProfile;
+    const updated: ShopProfile = {
+      ...existing,
+      shopName: cleanShopName,
+      ownerName: cleanOwnerName,
+      timezone: updates.timezone ? clampText(updates.timezone, 64) : existing.timezone,
+      defaultOwnerLanguage: updates.defaultOwnerLanguage ?? existing.defaultOwnerLanguage,
+      defaultCustomerLanguage: updates.defaultCustomerLanguage ?? existing.defaultCustomerLanguage,
+      updatedAt: now,
+    };
+    await updateDoc(shopRef, {
+      shopName: updated.shopName,
+      ownerName: updated.ownerName,
+      timezone: updated.timezone,
+      defaultOwnerLanguage: updated.defaultOwnerLanguage,
+      defaultCustomerLanguage: updated.defaultCustomerLanguage,
+      updatedAt: updated.updatedAt,
+    });
+    return updated;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, shopPath);
+  }
+}
+
+export function subscribeTickets(
+  mode: StorageMode,
+  shopId: string,
+  onData: (tickets: TicketRecord[]) => void,
+  onError: (err: Error) => void
+): Unsubscribe {
+  if (mode === 'preview') {
+    const emit = () => {
+      const state = readPreviewState();
+      const sorted = Object.values(state.tickets).sort(
+        (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
+      );
+      onData(sorted);
+    };
+    emit();
+    previewListeners.add(emit);
+    const onStorage = (ev: StorageEvent) => {
+      if (ev.key === PREVIEW_STORAGE_KEY) emit();
+    };
+    if (typeof window !== 'undefined') {
+      window.addEventListener('storage', onStorage);
+    }
+    return () => {
+      previewListeners.delete(emit);
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('storage', onStorage);
+      }
+    };
+  }
+
+  const services = getFirebaseServices();
+  if (!services) {
+    onError(new Error('Firebase services are not configured.'));
+    return () => {};
+  }
+
+  const ticketsPath = `shops/${shopId}/tickets`;
+  const q = query(
+    collection(services.db, 'shops', shopId, 'tickets'),
+    orderBy('updatedAt', 'desc')
+  );
+
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const tickets = snapshot.docs.map((d) => d.data() as TicketRecord);
+      onData(tickets);
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.LIST, ticketsPath);
+      } catch (wrapped) {
+        onError(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+      }
+    }
+  );
+}
+
+export async function getTicketDetail(
+  mode: StorageMode,
+  shopId: string,
+  ticketId: string
+): Promise<TicketDetail | null> {
+  if (mode === 'preview') {
+    const state = readPreviewState();
+    const ticket = state.tickets[ticketId];
+    if (!ticket) return null;
+    const revisions = [...(state.revisions[ticketId] ?? [])].sort(
+      (a, b) => b.revisionNumber - a.revisionNumber
+    );
+    const turns = [...(state.turns[ticketId] ?? [])].sort(
+      (a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()
+    );
+    return { ticket, revisions, turns };
+  }
+
+  const services = getFirebaseServices();
+  if (!services) {
+    throw new Error('Firebase services are not configured.');
+  }
+
+  const ticketPath = `shops/${shopId}/tickets/${ticketId}`;
+  try {
+    const ticketRef = doc(services.db, 'shops', shopId, 'tickets', ticketId);
+    const ticketSnap = await getDoc(ticketRef);
+    if (!ticketSnap.exists()) return null;
+
+    const revSnap = await getDocs(
+      query(
+        collection(services.db, 'shops', shopId, 'tickets', ticketId, 'revisions'),
+        orderBy('revisionNumber', 'desc')
+      )
+    );
+    const turnSnap = await getDocs(
+      query(
+        collection(services.db, 'shops', shopId, 'tickets', ticketId, 'turns'),
+        orderBy('createdAt', 'asc')
+      )
+    );
+
+    return {
+      ticket: ticketSnap.data() as TicketRecord,
+      revisions: revSnap.docs.map((d) => d.data() as TicketRevisionRecord),
+      turns: turnSnap.docs.map((d) => d.data() as ConversationTurnRecord),
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, ticketPath);
+  }
+}
+
+export interface CreateTicketInput {
+  clientTicketId?: string;
+  customerName: string;
+  customerReference: string;
+  ownerLanguage: SupportedLanguage;
+  customerLanguage: SupportedLanguage;
+  spokenLanguage: SupportedLanguage;
+  translatedLanguage: SupportedLanguage;
+  originalTranscript: string;
+  translatedText: string;
+  fields: AlterationFields;
+  instructionAt?: string;
+  modeAction: 'draft' | 'awaiting' | 'confirm';
+  turns?: Array<{
+    speaker: 'owner' | 'customer';
+    sourceLanguage: SupportedLanguage;
+    targetLanguage: SupportedLanguage;
+    originalText: string;
+    translatedText: string;
+    createdAt?: string;
+  }>;
+}
+
+export async function createTicketWithRevision(
+  mode: StorageMode,
+  shopId: string,
+  input: CreateTicketInput
+): Promise<TicketDetail> {
+  const now = new Date().toISOString();
+  const instructionAt = input.instructionAt || now;
+  const cleanFields = sanitizeAlterationFields(input.fields);
+  const summary = buildInstructionSummary(cleanFields);
+  const missingFields = detectMissingFields(cleanFields);
+  const isConfirm = input.modeAction === 'confirm';
+  const ticketStatus: TicketStatus = isConfirm
+    ? 'Ready for work'
+    : input.modeAction === 'awaiting'
+      ? 'Awaiting confirmation'
+      : 'Draft';
+  const safeClientTicketId = input.clientTicketId
+    ? input.clientTicketId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64)
+    : '';
+
+  if (mode === 'preview') {
+    const state = readPreviewState();
+    if (safeClientTicketId && state.tickets[safeClientTicketId]) {
+      return {
+        ticket: state.tickets[safeClientTicketId],
+        revisions: state.revisions[safeClientTicketId] ?? [],
+        turns: state.turns[safeClientTicketId] ?? [],
+      };
+    }
+    const seq = state.shop.nextTicketSequence;
+    const ticketNumber = formatTicketNumber(seq);
+    const ticketId = safeClientTicketId || ticketNumber.toLowerCase();
+
+    state.shop = {
+      ...state.shop,
+      nextTicketSequence: seq + 1,
+      updatedAt: now,
+    };
+
+    const ticket: TicketRecord = {
+      ticketId,
+      shopId,
+      ticketNumber,
+      customerName: clampText(input.customerName, 100),
+      customerReference: clampText(input.customerReference, 60),
+      garment: cleanFields.garment || 'Garment pending',
+      status: ticketStatus,
+      ownerLanguage: input.ownerLanguage,
+      customerLanguage: input.customerLanguage,
+      latestInstructionSummary: summary,
+      latestConfirmedInstruction: isConfirm ? summary : '',
+      latestFields: cleanFields,
+      latestRevisionNumber: 1,
+      confirmedRevisionNumber: isConfirm ? 1 : 0,
+      instructionAt,
+      pickupDeadline: cleanFields.pickupDeadline,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const revision: TicketRevisionRecord = {
+      revisionId: 'rev-0001',
+      revisionNumber: 1,
+      ticketId,
+      shopId,
+      spokenLanguage: input.spokenLanguage,
+      translatedLanguage: input.translatedLanguage,
+      originalTranscript: clampText(input.originalTranscript, 2000),
+      translatedText: clampText(input.translatedText, 2000),
+      instructionSummary: summary,
+      fields: cleanFields,
+      changes: [],
+      missingFields,
+      instructionAt,
+      status: isConfirm
+        ? 'Confirmed'
+        : input.modeAction === 'awaiting'
+          ? 'Awaiting confirmation'
+          : 'Draft',
+      ...(isConfirm ? { confirmedAt: now } : {}),
+      createdAt: now,
+    };
+
+    const turns: ConversationTurnRecord[] = (input.turns ?? []).map((t, idx) => ({
+      turnId: `turn-${String(idx + 1).padStart(4, '0')}`,
+      ticketId,
+      shopId,
+      speaker: t.speaker,
+      sourceLanguage: t.sourceLanguage,
+      targetLanguage: t.targetLanguage,
+      originalText: clampText(t.originalText, 2000),
+      translatedText: clampText(t.translatedText, 2000),
+      revisionNumber: 1,
+      createdAt: t.createdAt || now,
+    }));
+
+    state.tickets[ticketId] = ticket;
+    state.revisions[ticketId] = [revision];
+    state.turns[ticketId] = turns;
+    writePreviewState(state);
+
+    return { ticket, revisions: [revision], turns };
+  }
+
+  const services = getFirebaseServices();
+  if (!services) {
+    throw new Error('Firebase services are not configured.');
+  }
+
+  const shopRef = doc(services.db, 'shops', shopId);
+  try {
+    return await runTransaction(services.db, async (tx) => {
+      // Idempotency guard: if a deterministic clientTicketId already exists, return it without creating a duplicate
+      if (safeClientTicketId) {
+        const existingTicketRef = doc(
+          services.db,
+          'shops',
+          shopId,
+          'tickets',
+          safeClientTicketId
+        );
+        const existingTicketSnap = await tx.get(existingTicketRef);
+        if (existingTicketSnap.exists()) {
+          const existingRevRef = doc(
+            services.db,
+            'shops',
+            shopId,
+            'tickets',
+            safeClientTicketId,
+            'revisions',
+            'rev-0001'
+          );
+          const existingRevSnap = await tx.get(existingRevRef);
+          return {
+            ticket: existingTicketSnap.data() as TicketRecord,
+            revisions: existingRevSnap.exists()
+              ? [existingRevSnap.data() as TicketRevisionRecord]
+              : [],
+            turns: [],
+          };
+        }
+      }
+
+      const shopSnap = await tx.get(shopRef);
+      if (!shopSnap.exists()) {
+        throw new Error('Shop profile not initialized.');
+      }
+      const shopData = shopSnap.data() as ShopProfile;
+      const seq = shopData.nextTicketSequence || 1;
+      const ticketNumber = formatTicketNumber(seq);
+      const ticketId = safeClientTicketId || ticketNumber.toLowerCase();
+
+      const ticketRef = doc(services.db, 'shops', shopId, 'tickets', ticketId);
+      const revRef = doc(services.db, 'shops', shopId, 'tickets', ticketId, 'revisions', 'rev-0001');
+
+      const ticket: TicketRecord = {
+        ticketId,
+        shopId,
+        ticketNumber,
+        customerName: clampText(input.customerName, 100),
+        customerReference: clampText(input.customerReference, 60),
+        garment: cleanFields.garment || 'Garment pending',
+        status: ticketStatus,
+        ownerLanguage: input.ownerLanguage,
+        customerLanguage: input.customerLanguage,
+        latestInstructionSummary: summary,
+        latestConfirmedInstruction: isConfirm ? summary : '',
+        latestFields: cleanFields,
+        latestRevisionNumber: 1,
+        confirmedRevisionNumber: isConfirm ? 1 : 0,
+        instructionAt,
+        pickupDeadline: cleanFields.pickupDeadline,
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      const revision: TicketRevisionRecord = {
+        revisionId: 'rev-0001',
+        revisionNumber: 1,
+        ticketId,
+        shopId,
+        spokenLanguage: input.spokenLanguage,
+        translatedLanguage: input.translatedLanguage,
+        originalTranscript: clampText(input.originalTranscript, 2000),
+        translatedText: clampText(input.translatedText, 2000),
+        instructionSummary: summary,
+        fields: cleanFields,
+        changes: [],
+        missingFields,
+        instructionAt,
+        status: isConfirm
+          ? 'Confirmed'
+          : input.modeAction === 'awaiting'
+            ? 'Awaiting confirmation'
+            : 'Draft',
+        ...(isConfirm ? { confirmedAt: now } : {}),
+        createdAt: now,
+      };
+
+      const turns: ConversationTurnRecord[] = (input.turns ?? []).map((t, idx) => ({
+        turnId: `turn-${Date.now()}-${String(idx + 1).padStart(3, '0')}`,
+        ticketId,
+        shopId,
+        speaker: t.speaker,
+        sourceLanguage: t.sourceLanguage,
+        targetLanguage: t.targetLanguage,
+        originalText: clampText(t.originalText, 2000),
+        translatedText: clampText(t.translatedText, 2000),
+        revisionNumber: 1,
+        createdAt: t.createdAt || now,
+      }));
+
+      tx.update(shopRef, {
+        nextTicketSequence: seq + 1,
+        updatedAt: now,
+      });
+      tx.set(ticketRef, ticket);
+      tx.set(revRef, revision);
+
+      for (const turn of turns) {
+        const turnRef = doc(services.db, 'shops', shopId, 'tickets', ticketId, 'turns', turn.turnId);
+        tx.set(turnRef, turn);
+      }
+
+      return { ticket, revisions: [revision], turns };
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `shops/${shopId}/tickets`);
+  }
+}
+
+export interface AddRevisionInput {
+  customerName?: string;
+  customerReference?: string;
+  ownerLanguage: SupportedLanguage;
+  customerLanguage: SupportedLanguage;
+  spokenLanguage: SupportedLanguage;
+  translatedLanguage: SupportedLanguage;
+  originalTranscript: string;
+  translatedText: string;
+  fields: AlterationFields;
+  instructionAt?: string;
+  newTurns?: Array<{
+    speaker: 'owner' | 'customer';
+    sourceLanguage: SupportedLanguage;
+    targetLanguage: SupportedLanguage;
+    originalText: string;
+    translatedText: string;
+    createdAt?: string;
+  }>;
+}
+
+export async function addTicketRevision(
+  mode: StorageMode,
+  shopId: string,
+  ticketId: string,
+  input: AddRevisionInput
+): Promise<TicketDetail> {
+  const now = new Date().toISOString();
+  const instructionAt = input.instructionAt || now;
+  const cleanFields = sanitizeAlterationFields(input.fields);
+  const summary = buildInstructionSummary(cleanFields);
+  const missingFields = detectMissingFields(cleanFields);
+
+  if (mode === 'preview') {
+    const state = readPreviewState();
+    const existing = state.tickets[ticketId];
+    if (!existing) throw new Error('Ticket not found.');
+    if (existing.status === 'Completed') {
+      throw new Error('Completed tickets cannot accept new revisions.');
+    }
+
+    const nextRevNumber = existing.latestRevisionNumber + 1;
+    const revisionId = `rev-${String(nextRevNumber).padStart(4, '0')}`;
+    const changes = computeFieldChanges(existing.latestFields, cleanFields);
+
+    const newStatus: TicketStatus = 'Awaiting confirmation';
+
+    const updatedTicket: TicketRecord = {
+      ...existing,
+      customerName:
+        input.customerName !== undefined
+          ? clampText(input.customerName, 100)
+          : existing.customerName,
+      customerReference:
+        input.customerReference !== undefined
+          ? clampText(input.customerReference, 60)
+          : existing.customerReference,
+      garment: cleanFields.garment || existing.garment,
+      status: newStatus,
+      ownerLanguage: input.ownerLanguage,
+      customerLanguage: input.customerLanguage,
+      latestInstructionSummary: summary,
+      latestConfirmedInstruction: '',
+      latestFields: cleanFields,
+      latestRevisionNumber: nextRevNumber,
+      confirmedRevisionNumber: 0,
+      instructionAt,
+      pickupDeadline: cleanFields.pickupDeadline,
+      updatedAt: now,
+    };
+
+    const existingRevs = (state.revisions[ticketId] ?? []).map((rev) =>
+      rev.status !== 'Superseded'
+        ? { ...rev, status: 'Superseded' as const }
+        : rev
+    );
+
+    const newRevision: TicketRevisionRecord = {
+      revisionId,
+      revisionNumber: nextRevNumber,
+      ticketId,
+      shopId,
+      spokenLanguage: input.spokenLanguage,
+      translatedLanguage: input.translatedLanguage,
+      originalTranscript: clampText(input.originalTranscript, 2000),
+      translatedText: clampText(input.translatedText, 2000),
+      instructionSummary: summary,
+      fields: cleanFields,
+      changes,
+      missingFields,
+      instructionAt,
+      status: 'Awaiting confirmation',
+      createdAt: now,
+    };
+
+    const existingTurns = state.turns[ticketId] ?? [];
+    const appendedTurns: ConversationTurnRecord[] = (input.newTurns ?? []).map((t, idx) => ({
+      turnId: `turn-${String(existingTurns.length + idx + 1).padStart(4, '0')}`,
+      ticketId,
+      shopId,
+      speaker: t.speaker,
+      sourceLanguage: t.sourceLanguage,
+      targetLanguage: t.targetLanguage,
+      originalText: clampText(t.originalText, 2000),
+      translatedText: clampText(t.translatedText, 2000),
+      revisionNumber: nextRevNumber,
+      createdAt: t.createdAt || now,
+    }));
+
+    state.tickets[ticketId] = updatedTicket;
+    state.revisions[ticketId] = [newRevision, ...existingRevs];
+    state.turns[ticketId] = [...existingTurns, ...appendedTurns];
+    writePreviewState(state);
+
+    return {
+      ticket: updatedTicket,
+      revisions: state.revisions[ticketId],
+      turns: state.turns[ticketId],
+    };
+  }
+
+  const services = getFirebaseServices();
+  if (!services) {
+    throw new Error('Firebase services are not configured.');
+  }
+
+  const ticketPath = `shops/${shopId}/tickets/${ticketId}`;
+  const ticketRef = doc(services.db, 'shops', shopId, 'tickets', ticketId);
+
+  try {
+    await runTransaction(services.db, async (tx) => {
+      const ticketSnap = await tx.get(ticketRef);
+      if (!ticketSnap.exists()) {
+        throw new Error('Ticket not found.');
+      }
+      const existing = ticketSnap.data() as TicketRecord;
+      if (existing.status === 'Completed') {
+        throw new Error('Completed tickets cannot accept new revisions.');
+      }
+
+      const nextRevNumber = existing.latestRevisionNumber + 1;
+      const revisionId = `rev-${String(nextRevNumber).padStart(4, '0')}`;
+      const changes = computeFieldChanges(existing.latestFields, cleanFields);
+      const newStatus: TicketStatus = 'Awaiting confirmation';
+
+      const prevRevId = `rev-${String(existing.latestRevisionNumber).padStart(4, '0')}`;
+      const prevRevRef = doc(
+        services.db,
+        'shops',
+        shopId,
+        'tickets',
+        ticketId,
+        'revisions',
+        prevRevId
+      );
+      const prevRevSnap = await tx.get(prevRevRef);
+
+      const updatedTicket: TicketRecord = {
+        ...existing,
+        customerName:
+          input.customerName !== undefined
+            ? clampText(input.customerName, 100)
+            : existing.customerName,
+        customerReference:
+          input.customerReference !== undefined
+            ? clampText(input.customerReference, 60)
+            : existing.customerReference,
+        garment: cleanFields.garment || existing.garment,
+        status: newStatus,
+        ownerLanguage: input.ownerLanguage,
+        customerLanguage: input.customerLanguage,
+        latestInstructionSummary: summary,
+        latestConfirmedInstruction: '',
+        latestFields: cleanFields,
+        latestRevisionNumber: nextRevNumber,
+        confirmedRevisionNumber: 0,
+        instructionAt,
+        pickupDeadline: cleanFields.pickupDeadline,
+        updatedAt: now,
+      };
+
+      const newRevision: TicketRevisionRecord = {
+        revisionId,
+        revisionNumber: nextRevNumber,
+        ticketId,
+        shopId,
+        spokenLanguage: input.spokenLanguage,
+        translatedLanguage: input.translatedLanguage,
+        originalTranscript: clampText(input.originalTranscript, 2000),
+        translatedText: clampText(input.translatedText, 2000),
+        instructionSummary: summary,
+        fields: cleanFields,
+        changes,
+        missingFields,
+        instructionAt,
+        status: 'Awaiting confirmation',
+        createdAt: now,
+      };
+
+      tx.set(ticketRef, updatedTicket);
+
+      if (prevRevSnap.exists()) {
+        const prevRev = prevRevSnap.data() as TicketRevisionRecord;
+        if (prevRev.status !== 'Superseded') {
+          tx.set(prevRevRef, { ...prevRev, status: 'Superseded' });
+        }
+      }
+
+      const newRevRef = doc(
+        services.db,
+        'shops',
+        shopId,
+        'tickets',
+        ticketId,
+        'revisions',
+        revisionId
+      );
+      tx.set(newRevRef, newRevision);
+
+      for (let i = 0; i < (input.newTurns ?? []).length; i += 1) {
+        const t = input.newTurns![i];
+        const turnId = `turn-${Date.now()}-${String(i + 1).padStart(3, '0')}`;
+        const turnRef = doc(services.db, 'shops', shopId, 'tickets', ticketId, 'turns', turnId);
+        const turnDoc: ConversationTurnRecord = {
+          turnId,
+          ticketId,
+          shopId,
+          speaker: t.speaker,
+          sourceLanguage: t.sourceLanguage,
+          targetLanguage: t.targetLanguage,
+          originalText: clampText(t.originalText, 2000),
+          translatedText: clampText(t.translatedText, 2000),
+          revisionNumber: nextRevNumber,
+          createdAt: t.createdAt || now,
+        };
+        tx.set(turnRef, turnDoc);
+      }
+    });
+
+    const detail = await getTicketDetail(mode, shopId, ticketId);
+    if (!detail) throw new Error('Ticket could not be reloaded.');
+    return detail;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, ticketPath);
+  }
+}
+
+export async function confirmTicketRevision(
+  mode: StorageMode,
+  shopId: string,
+  ticketId: string,
+  expectedRevisionNumber: number
+): Promise<TicketDetail> {
+  const now = new Date().toISOString();
+
+  if (mode === 'preview') {
+    const state = readPreviewState();
+    const existing = state.tickets[ticketId];
+    if (!existing) throw new Error('Ticket not found.');
+
+    validateConfirmationAttempt(existing, expectedRevisionNumber);
+
+    const revisions = state.revisions[ticketId] ?? [];
+    const targetRev = revisions.find((r) => r.revisionNumber === expectedRevisionNumber);
+    if (!targetRev) {
+      throw new Error(`Revision #${expectedRevisionNumber} not found.`);
+    }
+
+    const updatedTicket: TicketRecord = {
+      ...existing,
+      status: 'Ready for work',
+      confirmedRevisionNumber: expectedRevisionNumber,
+      latestConfirmedInstruction: targetRev.instructionSummary,
+      instructionAt: targetRev.instructionAt,
+      pickupDeadline: targetRev.fields.pickupDeadline,
+      updatedAt: now,
+    };
+
+    const updatedRevs = revisions.map((rev) =>
+      rev.revisionNumber === expectedRevisionNumber
+        ? { ...rev, status: 'Confirmed' as const, confirmedAt: now }
+        : rev
+    );
+
+    state.tickets[ticketId] = updatedTicket;
+    state.revisions[ticketId] = updatedRevs;
+    writePreviewState(state);
+
+    return {
+      ticket: updatedTicket,
+      revisions: updatedRevs,
+      turns: state.turns[ticketId] ?? [],
+    };
+  }
+
+  const services = getFirebaseServices();
+  if (!services) {
+    throw new Error('Firebase services are not configured.');
+  }
+
+  const ticketPath = `shops/${shopId}/tickets/${ticketId}`;
+  const ticketRef = doc(services.db, 'shops', shopId, 'tickets', ticketId);
+
+  try {
+    await runTransaction(services.db, async (tx) => {
+      const ticketSnap = await tx.get(ticketRef);
+      if (!ticketSnap.exists()) {
+        throw new Error('Ticket not found.');
+      }
+      const existing = ticketSnap.data() as TicketRecord;
+
+      validateConfirmationAttempt(existing, expectedRevisionNumber);
+
+      const revId = `rev-${String(expectedRevisionNumber).padStart(4, '0')}`;
+      const revRef = doc(services.db, 'shops', shopId, 'tickets', ticketId, 'revisions', revId);
+      const revSnap = await tx.get(revRef);
+      if (!revSnap.exists()) {
+        throw new Error(`Revision #${expectedRevisionNumber} not found.`);
+      }
+      const targetRev = revSnap.data() as TicketRevisionRecord;
+
+      const updatedTicket: TicketRecord = {
+        ...existing,
+        status: 'Ready for work',
+        confirmedRevisionNumber: expectedRevisionNumber,
+        latestConfirmedInstruction: targetRev.instructionSummary,
+        instructionAt: targetRev.instructionAt,
+        pickupDeadline: targetRev.fields.pickupDeadline,
+        updatedAt: now,
+      };
+
+      const updatedRev: TicketRevisionRecord = {
+        ...targetRev,
+        status: 'Confirmed',
+        confirmedAt: now,
+      };
+
+      tx.set(ticketRef, updatedTicket);
+      tx.set(revRef, updatedRev);
+    });
+
+    const detail = await getTicketDetail(mode, shopId, ticketId);
+    if (!detail) throw new Error('Ticket could not be reloaded.');
+    return detail;
+  } catch (error) {
+    if (error instanceof Error && error.name === 'StaleRevisionError') {
+      throw error;
+    }
+    handleFirestoreError(error, OperationType.UPDATE, ticketPath);
+  }
+}
+
+export async function markTicketCompleted(
+  mode: StorageMode,
+  shopId: string,
+  ticketId: string
+): Promise<TicketRecord> {
+  const now = new Date().toISOString();
+
+  if (mode === 'preview') {
+    const state = readPreviewState();
+    const existing = state.tickets[ticketId];
+    if (!existing) throw new Error('Ticket not found.');
+    if (existing.confirmedRevisionNumber !== existing.latestRevisionNumber) {
+      throw new Error('Confirm the latest instruction before marking this ticket completed.');
+    }
+    const updated: TicketRecord = {
+      ...existing,
+      status: 'Completed',
+      updatedAt: now,
+    };
+    state.tickets[ticketId] = updated;
+    writePreviewState(state);
+    return updated;
+  }
+
+  const services = getFirebaseServices();
+  if (!services) {
+    throw new Error('Firebase services are not configured.');
+  }
+
+  const ticketPath = `shops/${shopId}/tickets/${ticketId}`;
+  const ticketRef = doc(services.db, 'shops', shopId, 'tickets', ticketId);
+  try {
+    return await runTransaction(services.db, async (tx) => {
+      const snap = await tx.get(ticketRef);
+      if (!snap.exists()) throw new Error('Ticket not found.');
+      const existing = snap.data() as TicketRecord;
+      if (existing.confirmedRevisionNumber !== existing.latestRevisionNumber) {
+        throw new Error('Confirm the latest instruction before marking this ticket completed.');
+      }
+      const updated: TicketRecord = {
+        ...existing,
+        status: 'Completed',
+        updatedAt: now,
+      };
+      tx.set(ticketRef, updated);
+      return updated;
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, ticketPath);
+  }
+}

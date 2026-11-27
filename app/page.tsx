@@ -5,6 +5,7 @@ import { Footer } from '@/components/Footer';
 import { Header } from '@/components/Header';
 import { HowItWorks } from '@/components/HowItWorks';
 import { MotionProvider, Reveal } from '@/components/MotionWrapper';
+import { PublicRouteGate } from '@/components/PublicRouteGate';
 import { VoiceIllustration } from '@/components/VoiceIllustration';
 import { SITE_CONTENT } from '@/lib/content';
 
@@ -12,8 +13,9 @@ export default function HomePage() {
   const { skipLink, hero } = SITE_CONTENT;
 
   return (
-    <MotionProvider>
-      <div id="top" className="min-h-screen flex flex-col bg-[var(--fx-cream)] text-[var(--fx-ink)]">
+    <PublicRouteGate>
+      <MotionProvider>
+        <div id="top" className="min-h-screen flex flex-col bg-[var(--fx-cream)] text-[var(--fx-ink)]">
         {/* Accessible keyboard skip link */}
         <a
           href={skipLink.href}
@@ -89,7 +91,8 @@ export default function HomePage() {
         </main>
 
         <Footer />
-      </div>
-    </MotionProvider>
+        </div>
+      </MotionProvider>
+    </PublicRouteGate>
   );
 }

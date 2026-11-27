@@ -5,46 +5,68 @@ import Image from 'next/image';
 import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import {
+  AlertTriangle,
   ArrowLeft,
   ArrowRight,
   CheckCircle2,
   Loader2,
+  LogOut,
+  RotateCcw,
   ShieldCheck,
   Smartphone,
 } from 'lucide-react';
 import beforeTheCutLogo from '@/Before the Cut logo lockup.png';
+import { resolveRouteAccess, safeWorkspaceNextPath } from '@/lib/route-guards';
+import { AuthLoadingScreen } from './AuthLoadingScreen';
 import { useAuth } from './AuthProvider';
 
-function safeNextPath(raw: string | null): string {
-  if (!raw) return '/dashboard';
-  if (raw.startsWith('/') && !raw.startsWith('//') && !raw.startsWith('/sign-in')) {
-    return raw;
-  }
-  return '/dashboard';
-}
-
 function SignInInner() {
-  const { status, firebaseAvailable, authError, signInWithGoogle } = useAuth();
+  const {
+    status,
+    firebaseAvailable,
+    firebaseUser,
+    shop,
+    authError,
+    shopSetupError,
+    retryingShopSetup,
+    signInWithGoogle,
+    retryShopSetup,
+    signOut,
+  } = useAuth();
   const router = useRouter();
   const searchParams = useSearchParams();
-  const nextPath = safeNextPath(searchParams.get('next'));
+  const nextPath = safeWorkspaceNextPath(searchParams.get('next'));
 
   const [signingIn, setSigningIn] = useState(false);
 
+  const decision = resolveRouteAccess('sign-in', status, nextPath);
+  const redirectTarget = decision.action === 'redirect' ? decision.to : null;
+
   useEffect(() => {
-    if (status === 'signed-in') {
-      router.replace(nextPath);
+    if (redirectTarget) {
+      router.replace(redirectTarget);
     }
-  }, [status, nextPath, router]);
+  }, [redirectTarget, router]);
 
   const handleGoogleSignIn = async () => {
     setSigningIn(true);
-    const ok = await signInWithGoogle();
+    await signInWithGoogle();
     setSigningIn(false);
-    if (ok) {
-      router.replace(nextPath);
-    }
   };
+
+  const handleRetrySetup = async () => {
+    await retryShopSetup();
+  };
+
+  if (decision.action === 'loading') {
+    return <AuthLoadingScreen label="Loading Before the Cut…" />;
+  }
+
+  if (decision.action === 'redirect') {
+    return <AuthLoadingScreen label="Opening your workspace…" />;
+  }
+
+  const isSignedInNeedsSetup = Boolean(status === 'signed-in' && firebaseUser && !shop);
 
   return (
     <div className="min-h-screen flex flex-col bg-[var(--fx-cream)] text-[var(--fx-ink)]">
@@ -107,52 +129,104 @@ function SignInInner() {
 
           <div className="lg:col-span-6">
             <div className="rounded-[14px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-cream-card)] p-6 sm:p-8 fx-editorial-shadow">
-              <h2 className="text-xl font-extrabold tracking-[-0.02em] text-[var(--fx-ink)]">
-                Shop owner sign-in
-              </h2>
-              <p className="mt-1.5 text-sm text-[var(--fx-ink-muted)]">
-                Use your Google account to access your protected dashboard.
-              </p>
-
-              <div className="mt-6 space-y-3.5">
-                <button
-                  type="button"
-                  disabled={!firebaseAvailable || signingIn || status === 'loading'}
-                  onClick={handleGoogleSignIn}
-                  className="fx-focus flex w-full items-center justify-center gap-2.5 rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-ink)] px-5 py-3.5 text-[15px] font-bold text-[var(--fx-cream)] transition-all hover:-translate-y-0.5 hover:bg-[#2A2724] hover:shadow-[3px_3px_0_0_var(--fx-gold)] disabled:opacity-55"
-                >
-                  {signingIn || status === 'loading' ? (
-                    <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                  ) : (
-                    <ArrowRight className="h-4 w-4" aria-hidden="true" />
-                  )}
-                  <span>
-                    {signingIn
-                      ? 'Signing in with Google...'
-                      : status === 'loading'
-                        ? 'Checking session...'
-                        : 'Continue with Google'}
-                  </span>
-                </button>
-
-                {!firebaseAvailable && (
-                  <p
-                    role="alert"
-                    className="rounded-[8px] border border-[var(--fx-ink)]/25 bg-[var(--fx-gold)]/20 px-3.5 py-2.5 text-xs font-medium text-[var(--fx-ink)]"
-                  >
-                    Firebase Authentication is not configured in this environment.
-                  </p>
-                )}
-
-                {authError && (
-                  <div
-                    role="alert"
-                    className="rounded-[8px] border border-red-700/40 bg-red-50 px-3.5 py-2.5 text-xs font-semibold text-red-900"
-                  >
-                    {authError}
+              {isSignedInNeedsSetup && shopSetupError ? (
+                <div role="alert" className="space-y-4">
+                  <div className="flex items-start gap-2.5">
+                    <AlertTriangle
+                      className="mt-0.5 h-5 w-5 shrink-0 text-[var(--fx-ink)]"
+                      aria-hidden="true"
+                    />
+                    <div>
+                      <h2 className="text-xl font-extrabold tracking-[-0.02em] text-[var(--fx-ink)]">
+                        Finish shop setup
+                      </h2>
+                      <p className="mt-1 text-sm text-[var(--fx-ink-muted)]">
+                        {shopSetupError.message}
+                      </p>
+                    </div>
                   </div>
-                )}
-              </div>
+
+                  <p className="rounded-[8px] border border-[var(--fx-ink)]/20 bg-white px-3.5 py-2.5 font-mono text-xs font-semibold text-[var(--fx-ink)]">
+                    Diagnostic code: {shopSetupError.code} ({shopSetupError.operation} on shops/&#123;uid&#125;)
+                  </p>
+
+                  <div className="flex flex-wrap items-center gap-3 pt-1">
+                    <button
+                      type="button"
+                      disabled={retryingShopSetup}
+                      onClick={() => void handleRetrySetup()}
+                      className="fx-focus flex flex-1 items-center justify-center gap-2 rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-ink)] px-5 py-3 text-sm font-bold text-[var(--fx-cream)] transition-all hover:-translate-y-0.5 hover:bg-[#2A2724] hover:shadow-[3px_3px_0_0_var(--fx-gold)] disabled:opacity-55"
+                    >
+                      {retryingShopSetup ? (
+                        <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                      ) : (
+                        <RotateCcw className="h-4 w-4 text-[var(--fx-gold)]" aria-hidden="true" />
+                      )}
+                      <span>
+                        {retryingShopSetup ? 'Retrying shop setup...' : 'Retry shop setup'}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => void signOut()}
+                      className="fx-focus inline-flex items-center justify-center gap-1.5 rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-transparent px-4 py-3 text-sm font-semibold text-[var(--fx-ink)] hover:bg-[var(--fx-lilac)]/50"
+                    >
+                      <LogOut className="h-4 w-4" aria-hidden="true" />
+                      <span>Sign out</span>
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <>
+                  <h2 className="text-xl font-extrabold tracking-[-0.02em] text-[var(--fx-ink)]">
+                    Shop owner sign-in
+                  </h2>
+                  <p className="mt-1.5 text-sm text-[var(--fx-ink-muted)]">
+                    Use your Google account to access your protected dashboard.
+                  </p>
+
+                  <div className="mt-6 space-y-3.5">
+                    <button
+                      type="button"
+                      disabled={!firebaseAvailable || signingIn || status === 'loading' || isSignedInNeedsSetup}
+                      onClick={handleGoogleSignIn}
+                      className="fx-focus flex w-full items-center justify-center gap-2.5 rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-ink)] px-5 py-3.5 text-[15px] font-bold text-[var(--fx-cream)] transition-all hover:-translate-y-0.5 hover:bg-[#2A2724] hover:shadow-[3px_3px_0_0_var(--fx-gold)] disabled:opacity-55"
+                    >
+                      {signingIn || status === 'loading' || isSignedInNeedsSetup ? (
+                        <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                      ) : (
+                        <ArrowRight className="h-4 w-4" aria-hidden="true" />
+                      )}
+                      <span>
+                        {signingIn || isSignedInNeedsSetup
+                          ? 'Setting up your shop...'
+                          : status === 'loading'
+                            ? 'Checking session...'
+                            : 'Continue with Google'}
+                      </span>
+                    </button>
+
+                    {!firebaseAvailable && (
+                      <p
+                        role="alert"
+                        className="rounded-[8px] border border-[var(--fx-ink)]/25 bg-[var(--fx-gold)]/20 px-3.5 py-2.5 text-xs font-medium text-[var(--fx-ink)]"
+                      >
+                        Firebase Authentication is not configured in this environment.
+                      </p>
+                    )}
+
+                    {authError && (
+                      <div
+                        role="alert"
+                        className="rounded-[8px] border border-red-700/40 bg-red-50 px-3.5 py-2.5 text-xs font-semibold text-red-900"
+                      >
+                        {authError}
+                      </div>
+                    )}
+                  </div>
+                </>
+              )}
             </div>
           </div>
         </div>
@@ -163,13 +237,7 @@ function SignInInner() {
 
 export function SignInClient() {
   return (
-    <Suspense
-      fallback={
-        <div className="flex min-h-screen items-center justify-center bg-[var(--fx-cream)] text-sm font-semibold text-[var(--fx-ink-muted)]">
-          Loading sign-in...
-        </div>
-      }
-    >
+    <Suspense fallback={<AuthLoadingScreen label="Loading Before the Cut…" />}>
       <SignInInner />
     </Suspense>
   );

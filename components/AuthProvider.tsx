@@ -6,6 +6,7 @@ import React, {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from 'react';
 import {
@@ -15,6 +16,8 @@ import {
   type User,
 } from 'firebase/auth';
 import {
+  extractFirestoreErrorCode,
+  FirestoreDiagnosticError,
   getFirebaseServices,
   isFirebaseConfigured,
   testFirestoreConnection,
@@ -26,6 +29,12 @@ import {
 } from '@/lib/ticket-store';
 import type { ShopProfile, SupportedLanguage } from '@/lib/types';
 
+export interface ShopSetupError {
+  code: string;
+  operation: string;
+  message: string;
+}
+
 interface AuthContextValue {
   status: 'loading' | 'signed-out' | 'signed-in';
   storageMode: StorageMode;
@@ -35,7 +44,10 @@ interface AuthContextValue {
   firebaseUser: User | null;
   shop: ShopProfile | null;
   authError: string | null;
+  shopSetupError: ShopSetupError | null;
+  retryingShopSetup: boolean;
   signInWithGoogle: () => Promise<boolean>;
+  retryShopSetup: () => Promise<boolean>;
   signOut: () => Promise<void>;
   saveShopDetails: (updates: {
     shopName: string;
@@ -48,6 +60,43 @@ interface AuthContextValue {
 
 const AuthContext = createContext<AuthContextValue | null>(null);
 
+function toSafeShopSetupError(err: unknown): ShopSetupError {
+  if (err instanceof FirestoreDiagnosticError) {
+    const code = err.code;
+    const operation = err.operationType;
+    if (code === 'permission-denied') {
+      return {
+        code,
+        operation,
+        message:
+          'Google sign-in succeeded, but Firestore rejected shop profile access. Your session is still active — click Retry shop setup to try again.',
+      };
+    }
+    if (code === 'unavailable') {
+      return {
+        code,
+        operation,
+        message:
+          'Google sign-in succeeded, but Firestore is temporarily unreachable. Check your connection and click Retry shop setup.',
+      };
+    }
+    return {
+      code,
+      operation,
+      message:
+        'Google sign-in succeeded, but your shop profile could not be loaded right now. Click Retry shop setup to try again.',
+    };
+  }
+
+  const code = extractFirestoreErrorCode(err);
+  return {
+    code,
+    operation: 'setup',
+    message:
+      'Google sign-in succeeded, but your shop profile could not be initialized. Click Retry shop setup to try again.',
+  };
+}
+
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const firebaseAvailable = isFirebaseConfigured();
 
@@ -58,62 +107,89 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [shop, setShop] = useState<ShopProfile | null>(null);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [shopSetupError, setShopSetupError] = useState<ShopSetupError | null>(null);
+  const [retryingShopSetup, setRetryingShopSetup] = useState(false);
+
+  const mountedRef = useRef(true);
+  const activeUidRef = useRef<string | null>(null);
 
   useEffect(() => {
-    let active = true;
-    const services = getFirebaseServices();
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
+  const initializeShopForUser = useCallback(async (user: User): Promise<boolean> => {
+    activeUidRef.current = user.uid;
+    setFirebaseUser(user);
+    setAuthError(null);
+
+    try {
+      // Ensure the Firebase Auth ID token (including verified-email claim) is minted before Firestore calls
+      await user.getIdToken();
+      const profile = await ensureShopProfile('firebase', {
+        uid: user.uid,
+        displayName: user.displayName,
+      });
+
+      if (!mountedRef.current || activeUidRef.current !== user.uid) {
+        return false;
+      }
+
+      setFirebaseUser(user);
+      setShop(profile);
+      setShopSetupError(null);
+      setStatus('signed-in');
+      return true;
+    } catch (err) {
+      if (!mountedRef.current || activeUidRef.current !== user.uid) {
+        return false;
+      }
+
+      // Keep the user signed in so they can retry shop setup without re-authenticating
+      setFirebaseUser(user);
+      setShop(null);
+      setShopSetupError(toSafeShopSetupError(err));
+      setStatus('signed-in');
+      return false;
+    }
+  }, []);
+
+  useEffect(() => {
+    const services = getFirebaseServices();
     if (!services) {
-      return () => {
-        active = false;
-      };
+      return;
     }
 
     void testFirestoreConnection().then((res) => {
-      if (active) setFirestoreOnline(res.ok && !res.offline);
+      if (mountedRef.current) {
+        setFirestoreOnline(res.ok && !res.offline);
+      }
     });
 
     const unsubscribe = onAuthStateChanged(services.auth, async (user) => {
-      if (!active) return;
+      if (!mountedRef.current) return;
 
       if (user) {
-        try {
-          const profile = await ensureShopProfile('firebase', {
-            uid: user.uid,
-            displayName: user.displayName,
-            email: user.email,
-          });
-          if (!active) return;
-          setFirebaseUser(user);
-          setShop(profile);
-          setAuthError(null);
-          setStatus('signed-in');
-        } catch (err) {
-          if (!active) return;
-          setFirebaseUser(null);
-          setShop(null);
-          setAuthError(
-            err instanceof Error
-              ? err.message
-              : 'Could not load your shop profile from Firebase.'
-          );
-          setStatus('signed-out');
-        }
+        await initializeShopForUser(user);
       } else {
+        activeUidRef.current = null;
         setFirebaseUser(null);
         setShop(null);
+        setShopSetupError(null);
         setStatus('signed-out');
       }
     });
 
     return () => {
-      active = false;
       unsubscribe();
     };
-  }, []);
+  }, [initializeShopForUser]);
 
   const signInWithGoogle = useCallback(async (): Promise<boolean> => {
     setAuthError(null);
+    setShopSetupError(null);
     const services = getFirebaseServices();
     if (!services) {
       setAuthError('Firebase Authentication is not configured for this workspace.');
@@ -122,16 +198,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
     try {
       const credential = await signInWithPopup(services.auth, services.googleProvider);
-      const profile = await ensureShopProfile('firebase', {
-        uid: credential.user.uid,
-        displayName: credential.user.displayName,
-        email: credential.user.email,
-      });
-      setFirebaseUser(credential.user);
-      setShop(profile);
-      setStatus('signed-in');
-      return true;
+      // Shares the exact same deduplicated shop setup call as onAuthStateChanged
+      return await initializeShopForUser(credential.user);
     } catch (err) {
+      const code = extractFirestoreErrorCode(err);
       const msg = err instanceof Error ? err.message : String(err);
       if (msg.includes('popup-closed-by-user')) {
         setAuthError('Sign-in popup was closed before completing. Please try again.');
@@ -144,19 +214,50 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           'This domain is not yet authorized in Firebase Authentication. Add this host under Authorized Domains in the Firebase console.'
         );
       } else {
-        setAuthError('Unable to complete Google sign-in right now. Please try again.');
+        setAuthError(
+          `Unable to complete Google sign-in right now (${code}). Please try again.`
+        );
       }
       return false;
     }
-  }, []);
+  }, [initializeShopForUser]);
+
+  const retryShopSetup = useCallback(async (): Promise<boolean> => {
+    const services = getFirebaseServices();
+    const currentUser = services?.auth.currentUser ?? firebaseUser;
+    if (!currentUser) {
+      setStatus('signed-out');
+      return false;
+    }
+
+    setRetryingShopSetup(true);
+    setShopSetupError(null);
+    try {
+      // Force-refresh token on retry in case claims or session just updated
+      await currentUser.getIdToken(true);
+      return await initializeShopForUser(currentUser);
+    } catch (err) {
+      if (mountedRef.current) {
+        setShopSetupError(toSafeShopSetupError(err));
+      }
+      return false;
+    } finally {
+      if (mountedRef.current) {
+        setRetryingShopSetup(false);
+      }
+    }
+  }, [firebaseUser, initializeShopForUser]);
 
   const signOut = useCallback(async (): Promise<void> => {
     const services = getFirebaseServices();
     if (services && services.auth.currentUser) {
       await firebaseSignOut(services.auth);
     }
+    activeUidRef.current = null;
     setFirebaseUser(null);
     setShop(null);
+    setShopSetupError(null);
+    setAuthError(null);
     setStatus('signed-out');
   }, []);
 
@@ -188,7 +289,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       firebaseUser,
       shop,
       authError,
+      shopSetupError,
+      retryingShopSetup,
       signInWithGoogle,
+      retryShopSetup,
       signOut,
       saveShopDetails,
     }),
@@ -199,7 +303,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       firebaseUser,
       shop,
       authError,
+      shopSetupError,
+      retryingShopSetup,
       signInWithGoogle,
+      retryShopSetup,
       signOut,
       saveShopDetails,
     ]
