@@ -5,14 +5,19 @@ export interface NavLinkItem {
 
 export interface StepItem {
   number: string;
-  id: 'speak' | 'review' | 'confirm';
+  id: 'measure' | 'translate' | 'ticket' | 'stitch';
   title: string;
   description: string;
+  imageAlt: string;
+  roles: [string, string];
+  stat: { value: string; label: string };
+  next: string;
+  bubble: string[];
 }
 
 export const SITE_CONTENT = {
   brand: {
-    name: 'FlowerX',
+    name: 'Before the Cut',
     homeHref: '#top',
   },
   skipLink: {
@@ -55,48 +60,14 @@ export const SITE_CONTENT = {
   },
   howItWorks: {
     id: 'how-it-works',
-    kicker: 'Three clear steps',
+    kicker: 'Four clear steps',
     heading: 'How it works',
     steps: [
-      {
-        number: '01',
-        id: 'speak',
-        title: 'Speak',
-        description: 'Say what you need in your own words.',
-      },
-      {
-        number: '02',
-        id: 'review',
-        title: 'Review',
-        description: 'Check what the app understood.',
-      },
-      {
-        number: '03',
-        id: 'confirm',
-        title: 'Confirm',
-        description: 'Approve it or correct a detail.',
-      },
+      { number: '01', id: 'measure', title: 'Measure', description: 'The tailor takes the measurements and the customer says what they want, in their own words.', imageAlt: 'A tailor measuring a customer’s chest with a tape', roles: ['Customer explains', 'Tailor measures'], stat: { value: '12', label: 'practice handoffs tested' }, next: 'Next: Speak & translate', bubble: ['Chest 40', 'Sleeve 24', 'Length 42'] },
+      { number: '02', id: 'translate', title: 'Speak & translate', description: 'The customer speaks a change like “make the sleeves a little shorter”. Before the Cut shows it in the tailor’s language, such as Tamil, so nothing is lost.', imageAlt: 'Tailor and customer reading an English-to-Tamil translation on a phone', roles: ['Customer speaks', 'Tailor listens'], stat: { value: '≤20s', label: 'added per handoff' }, next: 'Next: Check the order ticket', bubble: ['Make the sleeves a little shorter', 'கைகளை கொஞ்சம் குட்டையாக்குங்கள்'] },
+      { number: '03', id: 'ticket', title: 'Check the order ticket', description: 'The request becomes an order ticket with the item, size and deadline. Both of them check it and fix any wrong detail before confirming.', imageAlt: 'Tailor and customer checking an order ticket on a phone', roles: ['Both check', 'Both confirm'], stat: { value: '≥90%', label: 'clear handoffs' }, next: 'Next: Stitch with confidence', bubble: ['#T-2047', 'Kurta', 'Size L', 'Nov 14'] },
+      { number: '04', id: 'stitch', title: 'Stitch with confidence', description: 'The worker gets the confirmed instruction at the bench, before the fabric is cut, and stitches exactly what was asked.', imageAlt: 'A tailor stitching purple fabric on a sewing machine', roles: ['Worker receives', 'Worker stitches'], stat: { value: '≥50%', label: 'fewer errors reaching the bench' }, next: 'That’s it – no wrong cuts', bubble: ['Confirmed at the bench'] },
     ] satisfies StepItem[],
-    vignettes: {
-      speak: {
-        bubbleLabel: 'Speak naturally',
-        signTitle: 'VOICE IN',
-        signSubtitle: 'STEP 01 · ANY LANGUAGE',
-      },
-      review: {
-        headerLeft: 'AI draft',
-        headerRight: '1 detail fixed',
-        prefix: 'Move appointment to',
-        misheard: 'Tuesday',
-        corrected: 'Thursday',
-        note: 'Corrected before confirming',
-      },
-      confirm: {
-        header: 'READY TO PROCEED',
-        status: 'Details verified',
-        subline: 'Your corrected request is set.',
-      },
-    },
   },
   about: {
     id: 'about-flowerx',
@@ -110,6 +81,34 @@ export const SITE_CONTENT = {
     plannedNoteValue: 'Cross-device dashboard (phone to computer)',
   },
   footer: {
+    tagline:
+      'A voice-first handoff for tailoring shops, so a late correction reaches the bench before the fabric is cut.',
+    navLabel: 'Footer sections',
+    sectionLinks: [
+      { label: 'How it works', href: '#how-it-works' },
+      { label: 'Meet FlowerX', href: '#about-flowerx' },
+    ] satisfies NavLinkItem[],
+    languages: [
+      { id: 'ta', label: 'Tamil', native: 'தமிழ்', font: '"Noto Sans Tamil"' },
+      { id: 'hi', label: 'Hindi', native: 'हिन्दी', font: '"Noto Sans Devanagari"' },
+      { id: 'ml', label: 'Malayalam', native: 'മലയാളം', font: '"Noto Sans Malayalam"' },
+      { id: 'te', label: 'Telugu', native: 'తెలుగు', font: '"Noto Sans Telugu"' },
+      { id: 'kn', label: 'Kannada', native: 'ಕನ್ನಡ', font: '"Noto Sans Kannada"' },
+      { id: 'bn', label: 'Bengali', native: 'বাংলা', font: '"Noto Sans Bengali"' },
+    ],
+    pilot: {
+      kicker: 'Supervised pilot targets',
+      scope: '4 tailoring shops in Chennai · 8–12 owners and workers · 40 orders',
+      targets: [
+        { value: '≥50%', label: 'fewer errors reaching the bench undetected' },
+        { value: '≥90%', label: 'handoffs the worker confirms clear' },
+        { value: '≤20s', label: 'added to each handoff, median' },
+      ],
+    },
+    credit: 'Built for the India Runs on Voice hackathon',
+    repoLabel: 'Before the Cut on GitHub',
+    repoHref: 'https://github.com/rahul180306/Before-the-cut',
+    copyrightLabel: 'FlowerX · Before the Cut',
     backToTopLabel: 'Back to top',
     backToTopHref: '#top',
   },

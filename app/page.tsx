@@ -2,6 +2,7 @@ import Link from 'next/link';
 import { ArrowDown, ArrowRight } from 'lucide-react';
 import { AboutFlowerX } from '@/components/AboutFlowerX';
 import { Footer } from '@/components/Footer';
+import { CharacterLine } from '@/components/CharacterLine';
 import { Header } from '@/components/Header';
 import { HowItWorks } from '@/components/HowItWorks';
 import { MotionProvider, Reveal } from '@/components/MotionWrapper';
@@ -85,6 +86,10 @@ export default function HomePage() {
               </div>
             </div>
           </section>
+
+          <div className="relative">
+            <CharacterLine />
+          </div>
 
           <HowItWorks />
           <AboutFlowerX />
