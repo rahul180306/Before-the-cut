@@ -7,7 +7,6 @@ import { useRouter, useSearchParams } from 'next/navigation';
 import {
   AlertTriangle,
   ArrowLeft,
-  ArrowRight,
   CheckCircle2,
   Loader2,
   LogOut,
@@ -19,6 +18,8 @@ import beforeTheCutLogo from '@/Before the Cut logo lockup.png';
 import { resolveRouteAccess, safeWorkspaceNextPath } from '@/lib/route-guards';
 import { AuthLoadingScreen } from './AuthLoadingScreen';
 import { useAuth } from './AuthProvider';
+import { TailorShears } from './signin/TailorShears';
+import { CutLineFrame, SignInDecor, TapeStrip, TicketPreview, VoiceBubble } from './signin/SignInExtras';
 
 function SignInInner() {
   const {
@@ -69,7 +70,7 @@ function SignInInner() {
   const isSignedInNeedsSetup = Boolean(status === 'signed-in' && firebaseUser && !shop);
 
   return (
-    <div className="min-h-screen flex flex-col bg-[var(--fx-cream)] text-[var(--fx-ink)]">
+    <div className="h-dvh overflow-hidden flex flex-col bg-[var(--fx-cream)] text-[var(--fx-ink)]">
       <header className="border-b border-[var(--fx-ink-line)] bg-[var(--fx-cream)]">
         <div className="mx-auto flex h-16 sm:h-[72px] max-w-[1600px] items-center justify-between px-4 sm:px-8 lg:px-12 xl:px-14">
           <Link
@@ -95,11 +96,13 @@ function SignInInner() {
         </div>
       </header>
 
-      <main className="flex flex-1 items-center justify-center px-4 py-12 sm:px-8">
+      <main className="relative flex min-h-0 flex-1 flex-col overflow-y-auto">
+        <SignInDecor />
+        <div className="relative flex flex-1 items-center justify-center px-4 py-6 sm:px-8">
         <div className="grid w-full max-w-4xl grid-cols-1 gap-8 lg:grid-cols-12 lg:items-center">
           <div className="space-y-5 lg:col-span-6">
             <p className="text-xs font-bold uppercase tracking-[0.08em] text-[var(--fx-ink-muted)]">
-              Before the Cut · FloorX
+              Before the Cut · FlowerX
             </p>
             <h1 className="text-[clamp(2rem,4vw,3.2rem)] font-extrabold leading-[1.06] tracking-[-0.03em] text-[var(--fx-ink)] text-balance">
               Open your shop{' '}
@@ -125,10 +128,14 @@ function SignInInner() {
                 <span>Generates a readable Shop ID ready for upcoming voice and ticket workflows.</span>
               </li>
             </ul>
+            <VoiceBubble />
           </div>
 
-          <div className="lg:col-span-6">
-            <div className="rounded-[14px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-cream-card)] p-6 sm:p-8 fx-editorial-shadow">
+          <div className="relative lg:col-span-6">
+            <TicketPreview />
+            <CutLineFrame />
+            <div className="relative rounded-[14px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-cream-card)] p-6 sm:p-8 fx-editorial-shadow pt-9 sm:pt-10">
+              <TapeStrip />
               {isSignedInNeedsSetup && shopSetupError ? (
                 <div role="alert" className="space-y-4">
                   <div className="flex items-start gap-2.5">
@@ -196,7 +203,7 @@ function SignInInner() {
                       {signingIn || status === 'loading' || isSignedInNeedsSetup ? (
                         <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
                       ) : (
-                        <ArrowRight className="h-4 w-4" aria-hidden="true" />
+                        <TailorShears className="h-6 w-[4.5rem] text-[var(--fx-gold)]" />
                       )}
                       <span>
                         {signingIn || isSignedInNeedsSetup
@@ -229,6 +236,7 @@ function SignInInner() {
               )}
             </div>
           </div>
+        </div>
         </div>
       </main>
     </div>
