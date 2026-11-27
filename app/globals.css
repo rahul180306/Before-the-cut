@@ -15,6 +15,7 @@
   --fx-ink-line: rgba(30, 28, 26, 0.16);
   --fx-lilac: #EEDBFF;
   --fx-lilac-ink: #2C2135;
+  --fx-lilac-deep: #B386D3;
   --fx-gold: #F2BD42;
   --fx-charcoal: #181715;
   --fx-charcoal-line: rgba(251, 248, 233, 0.16);
@@ -65,6 +66,27 @@ body {
   outline: 2px solid var(--fx-lilac);
   outline-offset: 3px;
   border-radius: 4px;
+}
+
+/* Scissors mark rocking open and closed */
+@keyframes fx-snip {
+  0%, 100% {
+    rotate: -4deg;
+  }
+  50% {
+    rotate: 5deg;
+  }
+}
+
+.fx-snip {
+  transform-origin: 45% 48%;
+  animation: fx-snip 1.15s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fx-snip {
+    animation: none;
+  }
 }
 
 /* Subtle ambient breathing for decorative waveform bars (compositor-only scaleY) */

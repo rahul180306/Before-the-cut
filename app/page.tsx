@@ -5,6 +5,7 @@ import { Footer } from '@/components/Footer';
 import { CharacterLine } from '@/components/CharacterLine';
 import { Header } from '@/components/Header';
 import { HowItWorks } from '@/components/HowItWorks';
+import { BeforeAfter } from '@/components/BeforeAfter';
 import { MotionProvider, Reveal } from '@/components/MotionWrapper';
 import { PublicRouteGate } from '@/components/PublicRouteGate';
 import { VoiceIllustration } from '@/components/VoiceIllustration';
@@ -79,7 +80,7 @@ export default function HomePage() {
               </div>
 
               {/* Right column: Read-only HTML/CSS VoiceIllustration */}
-              <div className="lg:col-span-6">
+              <div className="lg:col-span-6 -mt-6 lg:-mt-0 lg:-translate-y-8">
                 <Reveal immediate delay={0.08}>
                   <VoiceIllustration />
                 </Reveal>
@@ -92,6 +93,7 @@ export default function HomePage() {
           </div>
 
           <HowItWorks />
+          <BeforeAfter />
           <AboutFlowerX />
         </main>
 

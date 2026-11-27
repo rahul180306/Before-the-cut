@@ -69,6 +69,32 @@ export const SITE_CONTENT = {
       { number: '04', id: 'stitch', title: 'Stitch with confidence', description: 'The worker gets the confirmed instruction at the bench, before the fabric is cut, and stitches exactly what was asked.', imageAlt: 'A tailor stitching purple fabric on a sewing machine', roles: ['Worker receives', 'Worker stitches'], stat: { value: '≥50%', label: 'fewer errors reaching the bench' }, next: 'That’s it – no wrong cuts', bubble: ['Confirmed at the bench'] },
     ] satisfies StepItem[],
   },
+  beforeAfter: {
+    kicker: 'Why it matters',
+    heading: 'The same order, two endings',
+    without: {
+      label: 'Without Before the Cut',
+      points: [
+        { title: 'Lack of understanding', text: 'The customer speaks Hindi, the tailor understands Tamil. “Make the sleeves shorter” gets lost.' },
+        { title: 'Deadline not mentioned', text: 'Nobody writes down when it is needed, so the worker never knows it is due Nov 14.' },
+        { title: 'Details missed', text: 'Size and item are only remembered — they may not be written down.' },
+      ],
+      ticket: ['#T-????', 'Item ?', 'Size ?', 'Due ?'],
+      stamp: 'WRONG CUT',
+      outcome: 'May ruin the order',
+    },
+    with: {
+      label: 'With Before the Cut',
+      points: [
+        { title: 'Understood', text: 'The change shows up in the tailor’s own language, Tamil, right on the phone.' },
+        { title: 'Deadline on the ticket', text: 'The order ticket holds the item, size and the deadline Nov 14, like step 03.' },
+        { title: 'Both confirm', text: 'Tailor and customer check the ticket and tick it before anyone cuts.' },
+      ],
+      ticket: ['#T-2047', 'Kurta', 'Size L', 'Nov 14'],
+      stamp: 'SAVED',
+      outcome: 'Stitched right, on time',
+    },
+  },
   about: {
     id: 'about-flowerx',
     kicker: 'India Runs on Voice Hackathon',
