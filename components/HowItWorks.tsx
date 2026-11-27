@@ -22,7 +22,7 @@ function SpeakVignette() {
       </div>
 
       {/* Golden Indian-editorial signage plaque with double inner border */}
-      <div className="relative z-10 w-[86%] max-w-[236px] rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-gold)] p-1 fx-editorial-shadow-xs">
+      <div className="relative z-10 w-[86%] max-w-[236px] xl:max-w-[280px] rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-gold)] p-1 fx-editorial-shadow-xs">
         <div className="rounded-[5px] border border-[var(--fx-ink)] px-3 py-2 text-center">
           <p className="text-[14px] font-extrabold tracking-[0.06em] text-[var(--fx-ink)] leading-tight">
             {signTitle}
@@ -35,7 +35,7 @@ function SpeakVignette() {
       </div>
 
       {/* Dual ink-striped station posts & platform base */}
-      <div className="flex w-[60%] max-w-[164px] justify-between px-4">
+      <div className="flex w-[60%] max-w-[164px] xl:max-w-[196px] justify-between px-4">
         <span
           className="h-5 w-1.5 border-x border-[var(--fx-ink)]"
           style={{
@@ -51,7 +51,7 @@ function SpeakVignette() {
           }}
         />
       </div>
-      <div className="h-2 w-[90%] max-w-[248px] rounded-[3px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-gold)]" />
+      <div className="h-2 w-[90%] max-w-[248px] xl:max-w-[296px] rounded-[3px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-gold)]" />
     </div>
   );
 }
@@ -63,7 +63,7 @@ function ReviewVignette() {
   return (
     <div className="flex h-[176px] w-full items-center justify-center">
       {/* Memorable single-detail AI mishearing correction slip */}
-      <div className="w-full max-w-[288px] rounded-[10px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-cream-card)] fx-editorial-shadow-sm overflow-hidden">
+      <div className="w-full max-w-[288px] xl:max-w-[332px] rounded-[10px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-cream-card)] fx-editorial-shadow-sm overflow-hidden">
         <div className="flex items-center justify-between gap-2 border-b-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-lilac)] px-3.5 py-2">
           <span className="text-[11px] font-semibold text-[var(--fx-ink)]">
             {headerLeft}
@@ -104,7 +104,7 @@ function ConfirmVignette() {
       className="flex h-[176px] w-full items-center justify-center select-none"
     >
       {/* Editorial approval ticket plaque */}
-      <div className="w-full max-w-[264px] rounded-[10px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-cream-card)] fx-editorial-shadow-sm overflow-hidden">
+      <div className="w-full max-w-[264px] xl:max-w-[310px] rounded-[10px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-cream-card)] fx-editorial-shadow-sm overflow-hidden">
         <div className="border-b-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-gold)] px-3.5 py-2">
           <p className="text-[10px] font-extrabold tracking-[0.09em] text-[var(--fx-ink)]">
             {header}
@@ -149,7 +149,7 @@ export function HowItWorks() {
       aria-labelledby="how-it-works-heading"
       className="scroll-mt-16 border-t border-[var(--fx-ink-line)] py-20 sm:py-24 lg:py-28"
     >
-      <div className="mx-auto max-w-[1160px] px-4 sm:px-8 lg:px-10">
+      <div className="mx-auto max-w-[1600px] px-4 sm:px-8 lg:px-12 xl:px-14">
         <Reveal>
           <div className="mb-12 sm:mb-16 max-w-xl">
             <p className="text-xs sm:text-[13px] font-semibold tracking-[0.04em] text-[var(--fx-ink-muted)] mb-2.5">
@@ -157,7 +157,7 @@ export function HowItWorks() {
             </p>
             <h2
               id="how-it-works-heading"
-              className="text-[28px] sm:text-[34px] font-extrabold tracking-[-0.025em] leading-[1.15] text-[var(--fx-ink)]"
+              className="text-[28px] sm:text-[34px] xl:text-[38px] font-extrabold tracking-[-0.025em] leading-[1.15] text-[var(--fx-ink)]"
             >
               {heading}
             </h2>
@@ -165,11 +165,11 @@ export function HowItWorks() {
         </Reveal>
 
         {/* Three steps: thin horizontal ink connector on desktop, vertical connector on mobile */}
-        <ol className="relative grid grid-cols-1 gap-10 lg:grid-cols-3 lg:gap-10">
+        <ol className="relative grid grid-cols-1 gap-10 lg:grid-cols-3 lg:gap-12 xl:gap-16">
           {/* Desktop horizontal ink connector line aligned across the step number track */}
           <div
             aria-hidden="true"
-            className="pointer-events-none hidden lg:block absolute left-[16px] right-[16px] top-[204px] h-[1.5px] bg-[var(--fx-ink)]/85"
+            className="pointer-events-none hidden lg:block absolute left-[16px] right-[16px] top-[205px] h-[1.5px] bg-[var(--fx-ink)]/85"
           />
 
           {steps.map((step, index) => (

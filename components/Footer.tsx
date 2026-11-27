@@ -59,7 +59,7 @@ export function Footer() {
         aria-hidden="true"
         className="w-full overflow-hidden pt-14 pb-12 sm:pt-20 sm:pb-16"
       >
-        <div className="mx-auto flex h-20 sm:h-24 max-w-[1320px] items-center justify-between gap-[3px] sm:gap-[5px] px-4 sm:px-8">
+        <div className="mx-auto flex h-20 sm:h-24 xl:h-28 max-w-[1600px] items-center justify-between gap-[3px] sm:gap-[5px] px-4 sm:px-8 lg:px-12 xl:px-14">
           {FOOTER_WAVEFORM_BARS.map((bar, index) => {
             const style = {
               height: `${bar.heightPct}%`,
@@ -82,7 +82,7 @@ export function Footer() {
       </div>
 
       {/* Minimal closing footer row */}
-      <div className="mx-auto max-w-[1160px] px-4 sm:px-8 lg:px-10">
+      <div className="mx-auto max-w-[1600px] px-4 sm:px-8 lg:px-12 xl:px-14">
         <div className="flex items-center justify-between gap-4 border-t border-[var(--fx-charcoal-line)] py-7 sm:py-9">
           <BrandMark variant="dark" />
 

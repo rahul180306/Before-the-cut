@@ -11,9 +11,9 @@ export function AboutFlowerX() {
       aria-labelledby="about-flowerx-heading"
       className="scroll-mt-16 border-t border-[var(--fx-ink-line)] py-20 sm:py-24 lg:py-28"
     >
-      <div className="mx-auto max-w-[1160px] px-4 sm:px-8 lg:px-10">
+      <div className="mx-auto max-w-[1600px] px-4 sm:px-8 lg:px-12 xl:px-14">
         <Reveal>
-          <div className="grid grid-cols-1 gap-8 lg:grid-cols-12 lg:gap-12 items-start">
+          <div className="grid grid-cols-1 gap-8 lg:grid-cols-12 lg:gap-12 xl:gap-16 items-start">
             {/* Compact editorial left anchor */}
             <div className="lg:col-span-4 space-y-3">
               <p className="text-xs sm:text-[13px] font-semibold tracking-[0.04em] text-[var(--fx-ink-muted)]">
@@ -21,7 +21,7 @@ export function AboutFlowerX() {
               </p>
               <h2
                 id="about-flowerx-heading"
-                className="text-[28px] sm:text-[34px] font-extrabold tracking-[-0.025em] leading-[1.15] text-[var(--fx-ink)]"
+                className="text-[28px] sm:text-[34px] xl:text-[38px] font-extrabold tracking-[-0.025em] leading-[1.15] text-[var(--fx-ink)]"
               >
                 {heading}
               </h2>
@@ -35,11 +35,11 @@ export function AboutFlowerX() {
             </div>
 
             {/* Editorial narrative */}
-            <div className="lg:col-span-8 max-w-[62ch] space-y-5">
+            <div className="lg:col-span-8 max-w-[68ch] space-y-5">
               {paragraphs.map((paragraph, index) => (
                 <p
                   key={index}
-                  className="text-[16px] sm:text-[17px] leading-[1.75] text-[var(--fx-ink)]/90"
+                  className="text-[16px] sm:text-[17px] xl:text-[18px] leading-[1.75] text-[var(--fx-ink)]/90"
                 >
                   {paragraph}
                 </p>

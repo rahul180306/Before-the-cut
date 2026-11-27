@@ -27,14 +27,14 @@ export default function HomePage() {
           {/* Hero Section — 2 columns on desktop, stacked headline-first on mobile */}
           <section
             aria-labelledby="hero-headline"
-            className="mx-auto max-w-[1160px] px-4 sm:px-8 lg:px-10 pt-12 pb-20 sm:pt-16 sm:pb-24 lg:pt-20 lg:pb-28"
+            className="mx-auto max-w-[1600px] px-4 sm:px-8 lg:px-12 xl:px-14 pt-12 pb-20 sm:pt-16 sm:pb-24 lg:pt-20 lg:pb-28 xl:pt-24 xl:pb-32"
           >
-            <div className="grid grid-cols-1 items-center gap-12 lg:grid-cols-12 lg:gap-12">
+            <div className="grid grid-cols-1 items-center gap-12 lg:grid-cols-12 lg:gap-14 xl:gap-20">
               {/* Left column: Headline, supporting copy, primary CTA */}
-              <div className="lg:col-span-6 space-y-6 sm:space-y-7">
+              <div className="lg:col-span-6 space-y-6 sm:space-y-7 xl:space-y-8">
                 <h1
                   id="hero-headline"
-                  className="text-[clamp(2.55rem,5.2vw,4.35rem)] font-extrabold leading-[1.05] tracking-[-0.03em] text-[var(--fx-ink)] text-balance"
+                  className="text-[clamp(2.55rem,5.4vw,5.15rem)] font-extrabold leading-[1.03] tracking-[-0.03em] text-[var(--fx-ink)] text-balance"
                 >
                   <span>{hero.headlineLead}</span>
                   <br className="hidden lg:block" />{' '}
@@ -43,14 +43,14 @@ export default function HomePage() {
                   </span>
                 </h1>
 
-                <p className="max-w-[46ch] text-[16px] sm:text-[18px] leading-[1.68] text-[var(--fx-ink-muted)]">
+                <p className="max-w-[46ch] text-[16px] sm:text-[18px] xl:text-[20px] leading-[1.68] text-[var(--fx-ink-muted)]">
                   {hero.supportingCopy}
                 </p>
 
                 <div className="pt-1">
                   <a
                     href={hero.ctaHref}
-                    className="fx-focus group inline-flex items-center justify-center gap-2.5 rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-ink)] px-6 py-3.5 text-[15px] font-semibold text-[var(--fx-cream)] whitespace-nowrap shrink-0 transition-all duration-150 hover:-translate-y-0.5 hover:bg-[#2A2724] hover:shadow-[3px_3px_0_0_var(--fx-gold)] active:translate-y-0"
+                    className="fx-focus group inline-flex items-center justify-center gap-2.5 rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-ink)] px-6 py-3.5 xl:px-7 xl:py-4 text-[15px] xl:text-[16px] font-semibold text-[var(--fx-cream)] whitespace-nowrap shrink-0 transition-all duration-150 hover:-translate-y-0.5 hover:bg-[#2A2724] hover:shadow-[3px_3px_0_0_var(--fx-gold)] active:translate-y-0"
                   >
                     <span>{hero.ctaLabel}</span>
                     <ArrowDown
