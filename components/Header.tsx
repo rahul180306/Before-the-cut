@@ -6,7 +6,7 @@ import { SITE_CONTENT } from '@/lib/content';
 export function Header() {
   return (
     <header className="w-full border-b border-[var(--fx-ink-line)] bg-[var(--fx-cream)]">
-      <div className="mx-auto flex max-w-[1600px] items-center justify-between gap-3 sm:gap-4 px-4 sm:px-8 lg:px-12 xl:px-14 h-[72px] sm:h-20 xl:h-[88px]">
+      <div className="mx-auto flex max-w-[1600px] items-center justify-between gap-3 sm:gap-4 px-4 sm:px-8 lg:px-12 xl:px-14 h-[76px] sm:h-[88px] xl:h-[100px]">
         <a
           href={SITE_CONTENT.brand.homeHref}
           aria-label="Before the Cut — Back to top"
@@ -17,7 +17,7 @@ export function Header() {
             alt="Before the Cut"
             priority
             referrerPolicy="no-referrer"
-            className="h-11 max-w-[152px] sm:h-16 sm:max-w-none md:h-[68px] xl:h-[76px] w-auto object-contain"
+            className="h-12 max-w-[168px] sm:h-[72px] sm:max-w-none md:h-20 xl:h-[88px] w-auto object-contain"
           />
         </a>
 
