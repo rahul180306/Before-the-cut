@@ -19,6 +19,7 @@ import { resolveRouteAccess, safeWorkspaceNextPath } from '@/lib/route-guards';
 import { AuthLoadingScreen } from './AuthLoadingScreen';
 import { useAuth } from './AuthProvider';
 import { TailorShears } from './signin/TailorShears';
+import { GoogleMark } from './signin/GoogleMark';
 import { CutLineFrame, SignInDecor, TapeStrip, TicketPreview, VoiceBubble } from './signin/SignInExtras';
 
 function SignInInner() {
@@ -198,12 +199,13 @@ function SignInInner() {
                       type="button"
                       disabled={!firebaseAvailable || signingIn || status === 'loading' || isSignedInNeedsSetup}
                       onClick={handleGoogleSignIn}
-                      className="fx-focus flex w-full items-center justify-center gap-2.5 rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-ink)] px-5 py-3.5 text-[15px] font-bold text-[var(--fx-cream)] transition-all hover:-translate-y-0.5 hover:bg-[#2A2724] hover:shadow-[3px_3px_0_0_var(--fx-gold)] disabled:opacity-55"
+                      className="fx-focus relative flex w-full items-center justify-center gap-2.5 rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-ink)] px-5 py-3.5 text-[15px] font-bold text-[var(--fx-cream)] transition-all hover:-translate-y-0.5 hover:bg-[#2A2724] hover:shadow-[3px_3px_0_0_var(--fx-gold)] disabled:opacity-55"
                     >
+                      <GoogleMark className="absolute left-3.5 top-1/2 h-[23px] w-[23px] -translate-y-1/2" />
                       {signingIn || status === 'loading' || isSignedInNeedsSetup ? (
                         <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
                       ) : (
-                        <TailorShears className="h-6 w-[4.5rem] text-[var(--fx-gold)]" />
+                        <TailorShears className="h-6 w-[4.25rem] text-[var(--fx-gold)]" />
                       )}
                       <span>
                         {signingIn || isSignedInNeedsSetup
