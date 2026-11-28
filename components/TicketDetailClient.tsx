@@ -2,7 +2,7 @@
 
 import React, { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
-
+import { useRouter } from 'next/navigation';
 import { motion, useReducedMotion } from 'motion/react';
 import { GoldPin, HoldStamp } from '@/components/queue/QueueBits';
 import {
@@ -24,14 +24,18 @@ import {
   Loader2,
   Pencil,
   RefreshCw,
+  RotateCcw,
+  Trash2,
 } from 'lucide-react';
 import { useAuth } from '@/components/AuthProvider';
 import { ProtectedWorkspaceShell } from './ProtectedWorkspaceShell';
 import {
   addTicketRevision,
   confirmTicketRevision,
+  deleteTicket,
   getTicketDetail,
   markTicketCompleted,
+  reopenTicket,
 } from '@/lib/ticket-store';
 import {
   formatPickupDeadlineDisplay,
@@ -72,6 +76,7 @@ function revisionStatusStyle(status: RevisionStatus): string {
 }
 
 function TicketDetailInner({ ticketId }: { ticketId: string }) {
+  const router = useRouter();
   const { shop, storageMode, isGuest } = useAuth();
 
   const [detail, setDetail] = useState<TicketDetail | null>(null);
@@ -359,6 +364,39 @@ function TicketDetailInner({ ticketId }: { ticketId: string }) {
     }
   };
 
+  const handleReopen = async () => {
+    setActionBusy('reopen');
+    setActionError(null);
+    setActionSuccess(null);
+    try {
+      await reopenTicket(storageMode, shop.shopId, ticket.ticketId);
+      const fresh = await getTicketDetail(storageMode, shop.shopId, ticket.ticketId);
+      if (fresh) {
+        setDetail(fresh);
+        populateCorrectionForm(fresh);
+      }
+      setActionSuccess('Ticket reopened — it is back in Ready for work.');
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Unable to reopen this ticket.');
+    } finally {
+      setActionBusy(null);
+    }
+  };
+
+  const handleDelete = async () => {
+    if (!window.confirm(`Delete ticket ${ticket.ticketNumber}? This can't be undone.`)) return;
+    setActionBusy('delete');
+    setActionError(null);
+    setActionSuccess(null);
+    try {
+      await deleteTicket(storageMode, shop.shopId, ticket.ticketId);
+      void router.replace('/dashboard');
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Unable to delete this ticket.');
+      setActionBusy(null);
+    }
+  };
+
   return (
     <TicketDetailView
       shop={shop}
@@ -395,11 +433,13 @@ function TicketDetailInner({ ticketId }: { ticketId: string }) {
       onConfirm={() => void handleConfirmViewedRevision()}
       onSaveCorrection={(e) => void handleSaveCorrection(e)}
       onMarkCompleted={() => void handleMarkCompleted()}
+      onReopen={() => void handleReopen()}
+      onDelete={() => void handleDelete()}
     />
   );
 }
 
-export type TicketActionBusy = 'confirm' | 'correct' | 'complete' | 'refresh' | null;
+export type TicketActionBusy = 'confirm' | 'correct' | 'complete' | 'reopen' | 'delete' | 'refresh' | null;
 
 export interface CorrectionFormValues {
   garment: string;
@@ -427,6 +467,8 @@ export interface TicketDetailViewProps {
   onConfirm: () => void;
   onSaveCorrection: (e: React.FormEvent) => void;
   onMarkCompleted: () => void;
+  onReopen: () => void;
+  onDelete: () => void;
 }
 
 /** Presentational order-ticket screen; data and actions come from props. */
@@ -446,6 +488,8 @@ export function TicketDetailView({
   onConfirm,
   onSaveCorrection,
   onMarkCompleted,
+  onReopen,
+  onDelete,
 }: TicketDetailViewProps) {
   const reduce = useReducedMotion();
   const { ticket, revisions } = detail;
@@ -564,6 +608,36 @@ export function TicketDetailView({
               <span>Mark completed</span>
             </button>
           )}
+
+          {ticket.status === 'Completed' && (
+            <button
+              type="button"
+              disabled={actionBusy !== null}
+              onClick={() => onReopen()}
+              className="fx-focus inline-flex items-center gap-2 rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-ink)] px-5 py-2.5 text-sm font-bold text-[var(--fx-cream)] whitespace-nowrap transition-all hover:-translate-y-0.5 hover:shadow-[3px_3px_0_0_var(--fx-gold)] disabled:opacity-55"
+            >
+              {actionBusy === 'reopen' ? (
+                <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+              ) : (
+                <RotateCcw className="h-4 w-4" aria-hidden="true" />
+              )}
+              <span>Reopen ticket</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            disabled={actionBusy !== null}
+            onClick={() => onDelete()}
+            className="fx-focus inline-flex items-center gap-2 rounded-[8px] border-[1.5px] border-red-800/40 bg-[var(--fx-cream-card)] px-4 py-2.5 text-sm font-bold text-red-800 whitespace-nowrap hover:border-red-800 hover:bg-red-50 disabled:opacity-55"
+          >
+            {actionBusy === 'delete' ? (
+              <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+            ) : (
+              <Trash2 className="h-4 w-4" aria-hidden="true" />
+            )}
+            <span>Delete</span>
+          </button>
         </div>
       </div>
 

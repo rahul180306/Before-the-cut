@@ -112,6 +112,15 @@ export function DemoTicketPreview() {
           setDetail((d) => ({ ...d, ticket: { ...d.ticket, status: 'Completed' } }));
           setMessage('Ticket marked completed. (Sample only)');
         }}
+        onReopen={() => {
+          setDetail((d) => ({ ...d, ticket: { ...d.ticket, status: 'Ready for work' } }));
+          setMessage('Ticket reopened — back in Ready for work. (Sample only)');
+        }}
+        onDelete={() => {
+          if (window.confirm(`Delete ticket ${detail.ticket.ticketNumber}? This can't be undone.`)) {
+            setMessage('Sample screen — tickets are not deleted here.');
+          }
+        }}
       />
     </div>
   );

@@ -2,7 +2,7 @@
 
 // Demo-only queue view: shows the real Alteration queue screen with sample orders,
 // so the after-sign-in page can be seen without connecting to the live shop data.
-import React from 'react';
+import React, { useState } from 'react';
 import Link from 'next/link';
 
 import { ArrowLeft, Sparkles } from 'lucide-react';
@@ -137,13 +137,15 @@ function DemoNotice() {
 }
 
 export function DemoQueuePreview() {
+  const [tickets, setTickets] = useState<TicketRecord[]>(DEMO_TICKETS);
   return (
     <div className="min-h-screen bg-[var(--fx-cream)]">
       <DemoNotice />
       <DemoWorkspaceHeader />
       <DashboardView
         shop={DEMO_SHOP}
-        tickets={DEMO_TICKETS}
+        tickets={tickets}
+        onDeleteTicket={(t) => setTickets((all) => all.filter((x) => x.ticketId !== t.ticketId))}
         loading={false}
         error={null}
         onRetryLoad={() => undefined}

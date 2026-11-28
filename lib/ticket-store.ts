@@ -8,11 +8,15 @@ import {
   query,
   runTransaction,
   updateDoc,
+  writeBatch,
   type Unsubscribe,
 } from 'firebase/firestore';
 import { getFirebaseServices, handleFirestoreError, OperationType } from './firebase';
 import {
   buildInitialShopProfile,
+  buildReopenedTicket,
+  GUEST_SAMPLE_TICKET_ID,
+  remapGuestTicket,
   buildInstructionSummary,
   clampText,
   computeFieldChanges,
@@ -1078,4 +1082,150 @@ export async function markTicketCompleted(
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, ticketPath);
   }
+}
+
+export async function reopenTicket(
+  mode: StorageMode,
+  shopId: string,
+  ticketId: string
+): Promise<TicketRecord> {
+  const now = new Date().toISOString();
+
+  if (mode === 'preview') {
+    const state = readPreviewState();
+    const existing = state.tickets[ticketId];
+    if (!existing) throw new Error('Ticket not found.');
+    const updated = buildReopenedTicket(existing, now);
+    state.tickets[ticketId] = updated;
+    writePreviewState(state);
+    return updated;
+  }
+
+  const services = getFirebaseServices();
+  if (!services) throw new Error('Firebase services are not configured.');
+  const ticketPath = `shops/${shopId}/tickets/${ticketId}`;
+  const ticketRef = doc(services.db, 'shops', shopId, 'tickets', ticketId);
+  try {
+    return await runTransaction(services.db, async (tx) => {
+      const snap = await tx.get(ticketRef);
+      if (!snap.exists()) throw new Error('Ticket not found.');
+      const updated = buildReopenedTicket(snap.data() as TicketRecord, now);
+      tx.set(ticketRef, updated);
+      return updated;
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, ticketPath);
+  }
+}
+
+/** Permanently removes a ticket with its revisions and conversation turns. */
+export async function deleteTicket(
+  mode: StorageMode,
+  shopId: string,
+  ticketId: string
+): Promise<void> {
+  if (mode === 'preview') {
+    const state = readPreviewState();
+    if (!state.tickets[ticketId]) throw new Error('Ticket not found.');
+    delete state.tickets[ticketId];
+    delete state.revisions[ticketId];
+    delete state.turns[ticketId];
+    writePreviewState(state);
+    return;
+  }
+
+  const services = getFirebaseServices();
+  if (!services) throw new Error('Firebase services are not configured.');
+  const ticketPath = `shops/${shopId}/tickets/${ticketId}`;
+  try {
+    const [revSnap, turnSnap] = await Promise.all([
+      getDocs(collection(services.db, 'shops', shopId, 'tickets', ticketId, 'revisions')),
+      getDocs(collection(services.db, 'shops', shopId, 'tickets', ticketId, 'turns')),
+    ]);
+    const batch = writeBatch(services.db);
+    revSnap.forEach((d) => batch.delete(d.ref));
+    turnSnap.forEach((d) => batch.delete(d.ref));
+    batch.delete(doc(services.db, 'shops', shopId, 'tickets', ticketId));
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, ticketPath);
+  }
+}
+
+/** Tickets the visitor created in Guest mode (the built-in sample is excluded). */
+export function listGuestCreatedTickets(): TicketDetail[] {
+  if (typeof window === 'undefined') return [];
+  let raw: string | null = null;
+  try {
+    raw = window.localStorage.getItem(PREVIEW_STORAGE_KEY);
+  } catch {
+    return [];
+  }
+  if (!raw) return [];
+  const state = readPreviewState();
+  return Object.values(state.tickets)
+    .filter((t) => t.ticketId !== GUEST_SAMPLE_TICKET_ID)
+    .map((ticket) => ({
+      ticket,
+      revisions: state.revisions[ticket.ticketId] ?? [],
+      turns: state.turns[ticket.ticketId] ?? [],
+    }));
+}
+
+function removeGuestTicket(ticketId: string): void {
+  const state = readPreviewState();
+  delete state.tickets[ticketId];
+  delete state.revisions[ticketId];
+  delete state.turns[ticketId];
+  writePreviewState(state);
+}
+
+/**
+ * Copy every guest-created ticket into the signed-in shop with a fresh ticket number.
+ * Each ticket moves in its own transaction and is removed from the browser right after,
+ * so a failed run can be retried without creating duplicates.
+ */
+export async function migrateGuestTicketsToShop(
+  shopId: string
+): Promise<{ moved: number; failed: number }> {
+  const pending = listGuestCreatedTickets();
+  if (pending.length === 0) return { moved: 0, failed: 0 };
+  const services = getFirebaseServices();
+  if (!services) throw new Error('Firebase services are not configured.');
+  const db = services.db;
+  const shopRef = doc(db, 'shops', shopId);
+  let moved = 0;
+  let failed = 0;
+
+  const ordered = [...pending].sort((a, b) =>
+    a.ticket.createdAt.localeCompare(b.ticket.createdAt)
+  );
+  for (const detail of ordered) {
+    try {
+      await runTransaction(db, async (tx) => {
+        const shopSnap = await tx.get(shopRef);
+        if (!shopSnap.exists()) throw new Error('Shop profile not initialized.');
+        const shopData = shopSnap.data() as ShopProfile;
+        const seq = shopData.nextTicketSequence || 1;
+        const ticketNumber = formatTicketNumber(seq);
+        const ticketId = ticketNumber.toLowerCase();
+        const next = remapGuestTicket(detail, ticketId, ticketNumber, shopId);
+        const now = new Date().toISOString();
+        tx.update(shopRef, { nextTicketSequence: seq + 1, updatedAt: now });
+        tx.set(doc(db, 'shops', shopId, 'tickets', ticketId), next.ticket);
+        for (const rev of next.revisions) {
+          tx.set(doc(db, 'shops', shopId, 'tickets', ticketId, 'revisions', rev.revisionId), rev);
+        }
+        for (const turn of next.turns) {
+          tx.set(doc(db, 'shops', shopId, 'tickets', ticketId, 'turns', turn.turnId), turn);
+        }
+      });
+      removeGuestTicket(detail.ticket.ticketId);
+      moved += 1;
+    } catch (err) {
+      console.error('Guest ticket migration failed', err);
+      failed += 1;
+    }
+  }
+  return { moved, failed };
 }

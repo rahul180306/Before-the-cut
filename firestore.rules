@@ -261,10 +261,11 @@ service cloud.firestore {
         allow create: if isShopOwner(shopId)
           && isValidId(ticketId)
           && isValidTicket(request.resource.data, shopId, ticketId)
-          && request.resource.data.latestRevisionNumber == 1;
+          && request.resource.data.latestRevisionNumber >= 1
+          && request.resource.data.latestRevisionNumber <= 1000
+          && request.resource.data.confirmedRevisionNumber <= request.resource.data.latestRevisionNumber;
         allow update: if isShopOwner(shopId)
           && isValidId(ticketId)
-          && resource.data.status != 'Completed'
           && isValidTicket(request.resource.data, shopId, ticketId)
           && request.resource.data.ticketId == resource.data.ticketId
           && request.resource.data.shopId == resource.data.shopId
@@ -273,7 +274,8 @@ service cloud.firestore {
           && (
             // Action 1: Save a new correction revision (atomically invalidates prior approval)
             (
-              request.resource.data.latestRevisionNumber == resource.data.latestRevisionNumber + 1
+              resource.data.status != 'Completed'
+              && request.resource.data.latestRevisionNumber == resource.data.latestRevisionNumber + 1
               && request.resource.data.status == 'Awaiting confirmation'
               && request.resource.data.confirmedRevisionNumber == 0
               && request.resource.data.latestConfirmedInstruction == ''
@@ -281,7 +283,8 @@ service cloud.firestore {
             ||
             // Action 2: Confirm the exact latest revision (rejects stale confirmations)
             (
-              request.resource.data.latestRevisionNumber == resource.data.latestRevisionNumber
+              resource.data.status != 'Completed'
+              && request.resource.data.latestRevisionNumber == resource.data.latestRevisionNumber
               && request.resource.data.status == 'Ready for work'
               && request.resource.data.confirmedRevisionNumber == resource.data.latestRevisionNumber
             )
@@ -293,8 +296,16 @@ service cloud.firestore {
               && request.resource.data.confirmedRevisionNumber == resource.data.latestRevisionNumber
               && request.resource.data.status == 'Completed'
             )
+            ||
+            // Action 4: Reopen a completed ticket back to Ready for work (undo an accidental completion)
+            (
+              resource.data.status == 'Completed'
+              && request.resource.data.status == 'Ready for work'
+              && request.resource.data.latestRevisionNumber == resource.data.latestRevisionNumber
+              && request.resource.data.confirmedRevisionNumber == resource.data.confirmedRevisionNumber
+            )
           );
-        allow delete: if false;
+        allow delete: if isShopOwner(shopId) && isValidId(ticketId);
 
         match /revisions/{revisionId} {
           allow get: if isShopOwner(shopId) && isValidId(ticketId) && isValidId(revisionId);
@@ -317,7 +328,7 @@ service cloud.firestore {
             && request.resource.data.instructionAt == resource.data.instructionAt
             && request.resource.data.createdAt == resource.data.createdAt
             && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'confirmedAt']);
-          allow delete: if false;
+          allow delete: if isShopOwner(shopId) && isValidId(ticketId) && isValidId(revisionId);
         }
 
         match /turns/{turnId} {
@@ -327,7 +338,8 @@ service cloud.firestore {
             && isValidId(ticketId)
             && isValidId(turnId)
             && isValidTurn(request.resource.data, shopId, ticketId, turnId);
-          allow update, delete: if false;
+          allow update: if false;
+          allow delete: if isShopOwner(shopId) && isValidId(ticketId) && isValidId(turnId);
         }
       }
     }

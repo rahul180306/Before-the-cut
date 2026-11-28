@@ -371,3 +371,38 @@ export function toDatetimeLocalValue(isoOrLocal: string | undefined): string {
   const pad = (n: number) => String(n).padStart(2, '0');
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
+
+/** Mirrors firestore.rules Action 4: only a completed ticket can be reopened, back to Ready for work. */
+export function canReopenTicket(
+  ticket: Pick<TicketRecord, 'status'>
+): boolean {
+  return ticket.status === 'Completed';
+}
+
+/** Ticket fields after reopening an accidentally completed ticket (revisions untouched). */
+export function buildReopenedTicket(ticket: TicketRecord, nowIso: string): TicketRecord {
+  if (!canReopenTicket(ticket)) {
+    throw new Error('Only completed tickets can be reopened.');
+  }
+  return { ...ticket, status: 'Ready for work', updatedAt: nowIso };
+}
+
+/** Ticket id of the built-in guest demo sample; never carried into a real shop. */
+export const GUEST_SAMPLE_TICKET_ID = 'btc-0017';
+
+/**
+ * Re-key a guest-mode ticket (with its revisions and turns) for a real shop.
+ * Status, revision numbers and confirmed revision stay exactly as they were.
+ */
+export function remapGuestTicket(
+  detail: TicketDetail,
+  newTicketId: string,
+  newTicketNumber: string,
+  shopId: string
+): TicketDetail {
+  return {
+    ticket: { ...detail.ticket, ticketId: newTicketId, ticketNumber: newTicketNumber, shopId },
+    revisions: detail.revisions.map((r) => ({ ...r, ticketId: newTicketId, shopId })),
+    turns: detail.turns.map((t) => ({ ...t, ticketId: newTicketId, shopId })),
+  };
+}

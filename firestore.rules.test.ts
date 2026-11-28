@@ -154,6 +154,13 @@ test('firestore.rules enforces strict shop ownership, immutable shop identity, v
   assert.match(rules, /request\.resource\.data\.shopCode == resource\.data\.shopCode/);
   assert.match(rules, /request\.resource\.data\.createdAt == resource\.data\.createdAt/);
   assert.match(rules, /resource\.data\.status != 'Completed'/);
+  // Action 4: an accidentally completed ticket can be reopened to Ready for work
+  assert.match(
+    rules,
+    /resource\.data\.status == 'Completed'\s*&& request\.resource\.data\.status == 'Ready for work'/
+  );
+  // Shop owners can delete their own tickets; shop profiles stay undeletable
+  assert.match(rules, /allow delete: if isShopOwner\(shopId\) && isValidId\(ticketId\);/);
   assert.match(rules, /request\.resource\.data\.confirmedRevisionNumber == 0/);
   assert.match(rules, /request\.resource\.data\.latestConfirmedInstruction == ''/);
   assert.match(

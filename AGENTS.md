@@ -1,0 +1,7 @@
+# Before the Cut — project rules
+
+- Sign in stays on Google via the repo's Firebase project (`lib/firebase-config.ts`, `firestore.rules`), not a separate auth service. Why: the team's Firestore data, security rules and shop profiles live in that project.
+- Order permissions live in `firestore.rules`; the pure helpers in `lib/types.ts` mirror them and both are covered by tests. Why: ticket revisions and shop ownership must stay consistent between client checks and deployed rules.
+- Completed tickets can only move back to 'Ready for work' (rules Action 4, `buildReopenedTicket` in `lib/types.ts`), and deleting a ticket also removes its revisions and turns. Why: undoing an accidental completion must keep the confirmed revision intact, and no orphaned history should be left behind.
+- Guest-mode tickets (except the built-in sample) move into the shop on first signed-in dashboard load via `migrateGuestTicketsToShop`, one transaction per ticket with a fresh shop number, then are removed from the browser. Why: guests keep their work after Google sign-in without duplicates on retry.
+- The marketing landing page lives in `components/*` and renders from `app/page.tsx`; the signed-in shop workspace (sign-in, queue, new ticket, ticket detail) lives behind `app/sign-in`, `app/dashboard`, `app/tickets/new` and `app/tickets/[ticketId]`. Why: both halves ship in one Next.js app and the workspace screens must keep working after landing-page edits.

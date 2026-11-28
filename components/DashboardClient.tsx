@@ -1,12 +1,13 @@
 "use client";
 
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { MotionConfig, motion } from 'motion/react';
 import {
   AlertTriangle,
   ArrowRight,
   RotateCcw,
   Scissors,
+  Trash2,
   X,
 } from 'lucide-react';
 import Link from 'next/link';
@@ -24,7 +25,12 @@ import {
 } from '@/components/queue/QueueBits';
 import { TailorShears } from '@/components/signin/TailorShears';
 import { ProtectedWorkspaceShell } from './ProtectedWorkspaceShell';
-import { subscribeTickets } from '@/lib/ticket-store';
+import {
+  deleteTicket,
+  listGuestCreatedTickets,
+  migrateGuestTicketsToShop,
+  subscribeTickets,
+} from '@/lib/ticket-store';
 import { FirestoreDiagnosticError } from '@/lib/firebase';
 import {
   computeDashboardSummary,
@@ -74,6 +80,8 @@ export interface DashboardViewProps {
   error: { message: string; code?: string } | null;
   onRetryLoad: () => void;
   now?: Date;
+  /** When provided, each ticket shows a Delete button (after a confirm prompt). */
+  onDeleteTicket?: (ticket: TicketRecord) => void;
 }
 
 export function DashboardView({
@@ -83,6 +91,7 @@ export function DashboardView({
   error,
   onRetryLoad,
   now,
+  onDeleteTicket,
 }: DashboardViewProps) {
   const router = useRouter();
 
@@ -153,7 +162,7 @@ export function DashboardView({
   const hasTickets = tickets.length > 0;
   const hasActiveFilters = queueFilter !== 'All' || searchQuery.trim().length > 0;
 
-  const toggleSummaryFilter = (target: 'Awaiting confirmation' | 'Due today' | 'Ready for work') => {
+  const toggleSummaryFilter = (target: 'Awaiting confirmation' | 'Due today' | 'Ready for work' | 'Completed') => {
     setQueueFilter((current) => (current === target ? 'All' : target));
   };
 
@@ -163,7 +172,7 @@ export function DashboardView({
   };
 
   const summaryCards: Array<{
-    key: 'Awaiting confirmation' | 'Due today' | 'Ready for work';
+    key: 'Awaiting confirmation' | 'Due today' | 'Ready for work' | 'Completed';
     label: string;
     detail: string;
     count: number;
@@ -201,7 +210,23 @@ export function DashboardView({
       idleAccentClass:
         'border-[var(--fx-ink-line)] bg-[var(--fx-cream-card)] hover:border-[var(--fx-ink)]/50',
     },
+    {
+      key: 'Completed',
+      label: 'Completed',
+      detail: 'Finished orders',
+      count: summary.completed,
+      activeClass: 'border-[var(--fx-ink)] bg-[#ECE8DD] text-[var(--fx-ink)] fx-editorial-shadow-xs',
+      idleAccentClass:
+        'border-[var(--fx-ink-line)] bg-[var(--fx-cream-card)] hover:border-[var(--fx-ink)]/50',
+    },
   ];
+
+  const askDelete = (ticket: TicketRecord) => {
+    if (!onDeleteTicket) return;
+    if (window.confirm(`Delete ticket ${ticket.ticketNumber}? This can't be undone.`)) {
+      onDeleteTicket(ticket);
+    }
+  };
 
   const garmentChips = Array.from(
     new Set(
@@ -372,7 +397,7 @@ export function DashboardView({
             {/* Three compact, clickable live queue summaries */}
             <section
               aria-label="Queue overview"
-              className="mt-10 grid grid-cols-1 gap-x-4 gap-y-9 sm:grid-cols-3"
+              className="mt-10 grid grid-cols-1 gap-x-4 gap-y-9 sm:grid-cols-2 lg:grid-cols-4"
             >
               {summaryCards.map((card) => {
                 const active = queueFilter === card.key;
@@ -551,12 +576,12 @@ export function DashboardView({
                     <table className="w-full table-fixed border-collapse text-left">
                       <thead>
                         <tr className="border-b border-[var(--fx-ink)]/25 bg-[var(--fx-cream)] text-xs font-bold text-[var(--fx-ink-muted)]">
-                          <th className="py-3.5 pl-5 pr-3 w-[12%]">Ticket</th>
-                          <th className="py-3.5 px-3 w-[16%]">Garment</th>
-                          <th className="py-3.5 px-3 w-[29%]">Latest instruction</th>
-                          <th className="py-3.5 px-3 w-[18%]">Schedule</th>
-                          <th className="py-3.5 px-3 w-[12%]">Status</th>
-                          <th className="py-3.5 pl-3 pr-5 text-right w-[13%]">Next action</th>
+                          <th className="py-3.5 pl-5 pr-3 w-[11%]">Ticket</th>
+                          <th className="py-3.5 px-3 w-[14%]">Garment</th>
+                          <th className="py-3.5 px-3 w-[24%]">Latest instruction</th>
+                          <th className="py-3.5 px-3 w-[15%]">Schedule</th>
+                          <th className="py-3.5 px-3 w-[14%]">Status</th>
+                          <th className="py-3.5 pl-3 pr-5 text-right w-[22%]">Next action</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-[var(--fx-ink-line)] text-sm">
@@ -676,7 +701,22 @@ export function DashboardView({
 
                               {/* Next Action */}
                               <td className="py-4 pl-3 pr-5 align-top text-right">
-                                <Link
+                                <div className="flex items-center justify-end gap-1.5">
+                                  {onDeleteTicket && (
+                                    <button
+                                      type="button"
+                                      aria-label={`Delete ticket ${ticket.ticketNumber}`}
+                                      title={`Delete ticket ${ticket.ticketNumber}`}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        askDelete(ticket);
+                                      }}
+                                      className="fx-focus inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-[7px] border border-[var(--fx-ink-line)] bg-[var(--fx-cream-card)] text-[var(--fx-ink-muted)] transition-colors duration-150 hover:border-red-800/50 hover:bg-red-50 hover:text-red-800"
+                                    >
+                                      <Trash2 className="h-4 w-4" aria-hidden="true" />
+                                    </button>
+                                  )}
+                                  <Link
                                   href={`/tickets/${ticket.ticketId}`}
                                   onClick={(e) => e.stopPropagation()}
                                   className={`fx-focus inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-[7px] px-3 py-1.5 text-xs font-bold whitespace-nowrap transition-colors duration-150 ${
@@ -690,6 +730,7 @@ export function DashboardView({
                                   <span>{action.label}</span>
                                   <ArrowRight className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                                 </Link>
+                                </div>
                               </td>
                             </motion.tr>
                           );
@@ -821,6 +862,17 @@ export function DashboardView({
                               <span>{action.label}</span>
                               <ArrowRight className="h-4 w-4 shrink-0" aria-hidden="true" />
                             </Link>
+                            {onDeleteTicket && (
+                              <button
+                                type="button"
+                                aria-label={`Delete ticket ${ticket.ticketNumber}`}
+                                onClick={() => askDelete(ticket)}
+                                className="fx-focus mx-auto mt-2 flex w-fit min-h-[36px] items-center gap-1.5 rounded-[8px] border border-[var(--fx-ink-line)] bg-[var(--fx-cream-card)] px-3 py-1.5 text-xs font-semibold text-[var(--fx-ink-muted)] transition-colors duration-150 hover:border-red-800/50 hover:bg-red-50 hover:text-red-800"
+                              >
+                                <Trash2 className="h-4 w-4" aria-hidden="true" />
+                                <span>Delete ticket</span>
+                              </button>
+                            )}
                           </div>
                         </motion.article>
                       );
@@ -879,6 +931,31 @@ function DashboardInner() {
     };
   }, [activeShopId, reloadNonce, storageMode]);
 
+  const [guestMove, setGuestMove] = useState<
+    { state: 'moving'; count: number } | { state: 'done'; count: number } | { state: 'failed' } | null
+  >(null);
+  const migrationStarted = useRef(false);
+
+  const runGuestMigration = useCallback(
+    (shopId: string) => {
+      const count = listGuestCreatedTickets().length;
+      if (count === 0) return;
+      setGuestMove({ state: 'moving', count });
+      migrateGuestTicketsToShop(shopId)
+        .then(({ moved, failed }) =>
+          setGuestMove(failed > 0 ? { state: 'failed' } : { state: 'done', count: moved })
+        )
+        .catch(() => setGuestMove({ state: 'failed' }));
+    },
+    []
+  );
+
+  useEffect(() => {
+    if (storageMode !== 'firebase' || !activeShopId || migrationStarted.current) return;
+    migrationStarted.current = true;
+    runGuestMigration(activeShopId);
+  }, [activeShopId, storageMode, runGuestMigration]);
+
   const handleRetryLoad = () => {
     setError(null);
     setLoading(true);
@@ -888,13 +965,51 @@ function DashboardInner() {
   if (!shop) return null;
 
   return (
+    <>
+      {guestMove && (
+        <div
+          role="status"
+          className="mx-auto mt-4 flex max-w-6xl flex-wrap items-center justify-between gap-3 rounded-[10px] border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-stone-800"
+        >
+          <span>
+            {guestMove.state === 'moving'
+              ? `Moving ${guestMove.count} guest ticket${guestMove.count === 1 ? '' : 's'} to your shop…`
+              : guestMove.state === 'done'
+                ? `${guestMove.count} guest ticket${guestMove.count === 1 ? '' : 's'} added to your shop.`
+                : 'Some guest tickets could not be moved yet. They are still saved in this browser.'}
+          </span>
+          {guestMove.state === 'failed' ? (
+            <button
+              type="button"
+              onClick={() => runGuestMigration(shop.shopId)}
+              className="fx-focus rounded-[8px] border border-stone-400 px-3 py-1 font-semibold hover:bg-white"
+            >
+              Try again
+            </button>
+          ) : guestMove.state === 'done' ? (
+            <button
+              type="button"
+              onClick={() => setGuestMove(null)}
+              className="fx-focus rounded-[8px] px-3 py-1 font-semibold hover:bg-white"
+            >
+              Dismiss
+            </button>
+          ) : null}
+        </div>
+      )}
     <DashboardView
       shop={shop}
       tickets={tickets}
       loading={loading}
       error={error}
       onRetryLoad={handleRetryLoad}
+      onDeleteTicket={(ticket) => {
+        deleteTicket(storageMode, shop.shopId, ticket.ticketId).catch((err: unknown) => {
+          window.alert(err instanceof Error ? err.message : 'Could not delete this ticket.');
+        });
+      }}
     />
+    </>
   );
 }
 
