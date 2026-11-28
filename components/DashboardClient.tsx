@@ -23,7 +23,6 @@ import {
   VoiceNoteBubble,
 } from '@/components/queue/QueueBits';
 import { TailorShears } from '@/components/signin/TailorShears';
-import stitchArt from '@/assets/steps/stitch.png.asset.json';
 import { ProtectedWorkspaceShell } from './ProtectedWorkspaceShell';
 import { subscribeTickets } from '@/lib/ticket-store';
 import { FirestoreDiagnosticError } from '@/lib/firebase';
@@ -41,6 +40,8 @@ import {
   type TicketRecord,
   type TicketStatus,
 } from '@/lib/types';
+
+const stitchArt = '/assets/steps/stitch.png';
 
 const STATUS_SELECT_OPTIONS: Array<{ value: DashboardQueueFilter; label: string }> = [
   { value: 'All', label: 'All statuses' },
@@ -346,7 +347,7 @@ export function DashboardView({
             aria-label="Empty ticket queue"
             className="mt-8 rounded-[14px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-cream-card)] px-6 py-12 sm:px-10 sm:py-14 text-center fx-editorial-shadow-sm"
           >
-            <img src={stitchArt.url} alt="" aria-hidden="true" width={220} height={220} className="mx-auto h-44 w-auto object-contain sm:h-52" />
+            <img src={stitchArt} alt="" aria-hidden="true" width={220} height={220} className="mx-auto h-44 w-auto object-contain sm:h-52" />
             <h2 className="mt-4 text-xl sm:text-2xl font-extrabold tracking-[-0.02em] text-[var(--fx-ink)]">
               Bench is clear — no orders waiting
             </h2>
@@ -526,7 +527,7 @@ export function DashboardView({
             >
               {filteredTickets.length === 0 ? (
                 <div className="rounded-[12px] border border-[var(--fx-ink-line)] bg-[var(--fx-cream-card)] px-6 py-10 text-center">
-                  <img src={stitchArt.url} alt="" aria-hidden="true" width={160} height={160} className="mx-auto mb-3 h-32 w-auto object-contain opacity-90" />
+                  <img src={stitchArt} alt="" aria-hidden="true" width={160} height={160} className="mx-auto mb-3 h-32 w-auto object-contain opacity-90" />
                   <h2 className="text-base font-extrabold text-[var(--fx-ink)]">
                     No matching tickets
                   </h2>

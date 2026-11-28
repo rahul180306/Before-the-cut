@@ -2,7 +2,7 @@
 
 import { SITE_CONTENT } from '@/lib/content';
 const beforeTheCutLogo = '/before-the-cut-logo.png';
-import beforeTheCutLogoLight from '@/assets/before-the-cut-logo-light.png.asset.json';
+const beforeTheCutLogoLight = '/assets/before-the-cut-logo-light.png';
 
 interface BrandMarkProps {
   variant?: 'light' | 'dark';
@@ -21,7 +21,7 @@ export function BrandMark({ variant = 'light' }: BrandMarkProps) {
     >
       {/* Same wordmark as the header logo; the dark version ships as a light cream file */}
       <img
-        src={isDark ? beforeTheCutLogoLight.url : beforeTheCutLogo}
+        src={isDark ? beforeTheCutLogoLight : beforeTheCutLogo}
         alt={SITE_CONTENT.brand.name}
         referrerPolicy="no-referrer"
         className={`w-auto object-contain transition-transform duration-200 group-hover:-translate-y-0.5 ${

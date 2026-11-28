@@ -3,17 +3,13 @@
 import { useEffect, useRef, useState } from 'react';
 import { motion, useMotionValue, useScroll, useTransform, useReducedMotion, type MotionValue } from 'motion/react';
 import { SITE_CONTENT, type StepItem } from '@/lib/content';
-import measure from '@/assets/steps/measure.png.asset.json';
-import translate from '@/assets/steps/translate.png.asset.json';
-import ticket from '@/assets/steps/ticket.png.asset.json';
-import stitch from '@/assets/steps/stitch.png.asset.json';
 import { Reveal } from './MotionWrapper';
 
 const IMAGES: Record<StepItem['id'], string> = {
-  measure: measure.url,
-  translate: translate.url,
-  ticket: ticket.url,
-  stitch: stitch.url,
+  measure: '/assets/steps/measure.png',
+  translate: '/assets/steps/translate.png',
+  ticket: '/assets/steps/ticket.png',
+  stitch: '/assets/steps/stitch.png',
 };
 
 function useIsDesktop() {
