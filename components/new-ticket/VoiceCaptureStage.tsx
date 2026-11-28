@@ -1,4 +1,5 @@
-'use client';
+"use client";
+
 
 import React, { useState } from 'react';
 import {
@@ -27,6 +28,8 @@ import {
   type SarvamSttLanguageCode,
 } from '@/lib/voice-intake';
 import { AudioWaveform } from './AudioWaveform';
+import { GoldPin } from '@/components/queue/QueueBits';
+import { TicketPreviewStrip, ScriptBadge, ClipTape } from './VoiceCaptureBits';
 
 export type VoiceRecordingState = 'idle' | 'recording' | 'transcribing';
 export type DraftSyncStatus =
@@ -147,13 +150,13 @@ export function VoiceCaptureStage({
   const renderSpeakerAndLanguage = (compact = false) => (
     <div
       className={`flex flex-wrap items-center justify-center gap-2 ${
-        compact ? 'w-full justify-between' : 'w-full max-w-md'
+        compact ? 'w-full justify-between' : 'w-full max-w-2xl'
       }`}
     >
       <div
         role="group"
         aria-label="Speaker label for next clip (manual selection)"
-        className="inline-flex rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-cream-card)] p-0.5"
+        className="inline-flex items-end gap-2"
       >
         {(['customer', 'owner'] as const).map((option) => {
           const active = speaker === option;
@@ -164,12 +167,25 @@ export function VoiceCaptureStage({
               disabled={isRecording || isTranscribing}
               aria-pressed={active}
               onClick={() => onSpeakerChange(option)}
-              className={`fx-focus min-h-[38px] rounded-[6px] px-3.5 py-1.5 text-xs sm:text-sm font-bold transition-colors duration-150 disabled:opacity-60 ${
+              className={`fx-focus relative inline-flex min-h-[38px] items-center gap-1.5 rounded-[4px] rounded-l-[12px] border-[1.5px] border-[var(--fx-ink)] py-1.5 pl-5 pr-3 text-xs sm:text-sm font-bold transition-all duration-200 disabled:opacity-60 ${
+                option === 'customer' ? 'bg-[var(--fx-lilac)] text-[var(--fx-lilac-ink)]' : 'bg-[var(--fx-gold)] text-[var(--fx-ink)]'
+              } ${
                 active
-                  ? 'bg-[var(--fx-ink)] text-[var(--fx-cream)]'
-                  : 'text-[var(--fx-ink-muted)] hover:text-[var(--fx-ink)]'
+                  ? '-rotate-3 -translate-y-0.5 shadow-[2px_3px_0_0_var(--fx-ink)]'
+                  : 'opacity-60 saturate-50 hover:opacity-90'
               }`}
             >
+              <span aria-hidden="true" className="absolute left-1.5 top-1/2 h-2 w-2 -translate-y-1/2 rounded-full border border-[var(--fx-ink)] bg-[var(--fx-cream)]" />
+              <span
+                aria-hidden="true"
+                className={
+                  option === 'customer'
+                    ? 'inline-flex items-center leading-none text-[11px] sm:text-[13px]'
+                    : ''
+                }
+              >
+                {option === 'customer' ? '👕' : '✂'}
+              </span>
               {formatSpeakerLabel(option)}
             </button>
           );
@@ -177,6 +193,7 @@ export function VoiceCaptureStage({
       </div>
 
       <div className="flex items-center gap-1.5">
+        <ScriptBadge code={spokenLanguageCode} />
         <label htmlFor="voice-spoken-language" className="sr-only">
           Spoken language
         </label>
@@ -200,7 +217,7 @@ export function VoiceCaptureStage({
   );
 
   const renderRecorderStage = () => (
-    <div className="flex w-full max-w-lg flex-col items-center text-center space-y-5">
+    <div className="flex w-full max-w-3xl flex-col items-center text-center space-y-4">
       {renderSpeakerAndLanguage(false)}
 
       {/* Clear non-color-only status indicator */}
@@ -237,6 +254,7 @@ export function VoiceCaptureStage({
         <p className="text-[48px] sm:text-[64px] font-extrabold tracking-[-0.04em] leading-none tabular-nums text-[var(--fx-ink)]">
           {formatElapsed(elapsedSeconds)}
         </p>
+        <ClipTape elapsed={elapsedSeconds} max={MAX_RECORDING_SECONDS} recording={isRecording} />
         <p className="text-xs font-semibold tabular-nums text-[var(--fx-ink-muted)]">
           / {formatElapsed(MAX_RECORDING_SECONDS)} max per clip · labeled as{' '}
           <span className="font-bold text-[var(--fx-ink)]">
@@ -248,14 +266,16 @@ export function VoiceCaptureStage({
       {/* Single live waveform */}
       <div className="w-full py-1">
         <AudioWaveform stream={activeStream} isRecording={isRecording} />
+        <TicketPreviewStrip recording={isRecording} transcribing={isTranscribing} demo={isGuest || !hasTurns} />
       </div>
 
       {/* Guest demo notice or Mic unavailable state */}
       {isGuest ? (
         <div
           role="status"
-          className="w-full rounded-[12px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-cream-card)] p-4 text-left space-y-3 fx-editorial-shadow-xs"
+          className="relative w-full -rotate-[0.6deg] rounded-[4px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-cream-card)] px-4 pb-3.5 pt-4 text-left space-y-2 shadow-[3px_4px_0_0_var(--fx-ink)] [background-image:repeating-linear-gradient(transparent_0_23px,var(--fx-ink-line)_23px_24px)]"
         >
+          <GoldPin className="absolute left-1/2 -top-1.5 -translate-x-1/2" />
           <p className="text-sm font-bold text-[var(--fx-ink)]">
             Live voice transcription is unavailable in Guest demo
           </p>
@@ -319,7 +339,7 @@ export function VoiceCaptureStage({
           </div>
         </div>
       ) : (
-        <p className="max-w-sm text-xs leading-relaxed text-[var(--fx-ink-muted)]">
+        <p className="max-w-lg text-xs leading-relaxed text-[var(--fx-ink-muted)]">
           Ask the customer for permission before recording. Audio may be transcribed with Sarvam or Groq and is never stored.
         </p>
       )}

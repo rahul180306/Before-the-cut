@@ -1,4 +1,5 @@
-'use client';
+"use client";
+
 
 import React, { useEffect, useRef, useState } from 'react';
 
@@ -95,7 +96,7 @@ export function AudioWaveform({
       analyser.getByteTimeDomainData(dataArray);
       let sumSquares = 0;
       for (let i = 0; i < bufferLength; i += 1) {
-        const centered = (dataArray[i] - 128) / 128;
+        const centered = ((dataArray[i] ?? 128) - 128) / 128;
         sumSquares += centered * centered;
       }
       const rms = Math.sqrt(sumSquares / bufferLength);
@@ -158,7 +159,7 @@ export function AudioWaveform({
     return (
       <div
         aria-hidden="true"
-        className={`w-full ${compact ? 'max-w-[140px]' : 'max-w-md mx-auto'}`}
+        className={`w-full ${compact ? 'max-w-[140px]' : 'max-w-2xl mx-auto'}`}
       >
         <div
           className={`w-full overflow-hidden rounded-[6px] border border-[var(--fx-ink)]/25 bg-[var(--fx-cream-card)] ${
@@ -179,9 +180,9 @@ export function AudioWaveform({
   return (
     <div
       aria-hidden="true"
-      className={`flex items-center justify-center gap-[3px] sm:gap-1 ${
-        compact ? 'h-7' : 'h-16 sm:h-20'
-      } w-full ${compact ? 'max-w-[150px]' : 'max-w-lg mx-auto'}`}
+      className={`relative flex items-center justify-center gap-[3px] sm:gap-1 ${compact ? '' : "before:absolute before:inset-x-0 before:top-1/2 before:border-t-2 before:border-dashed before:border-[var(--fx-ink)]/20 before:content-['']"} ${
+        compact ? 'h-7' : 'h-12 sm:h-14'
+      } w-full ${compact ? 'max-w-[150px]' : 'max-w-2xl mx-auto'}`}
     >
       {displayBars.map((level, index) => {
         const isLeading = active && index === displayBars.length - 1;
@@ -191,12 +192,12 @@ export function AudioWaveform({
         return (
           <span
             key={index}
-            className={`w-[3px] sm:w-1 rounded-[2px] transition-[height] duration-75 ${
+            className={`rounded-full transition-[height] duration-75 ${compact ? 'w-[3px]' : 'w-[3px] sm:w-1'} ${
               isLeading
                 ? 'bg-red-700'
                 : active
-                  ? 'bg-[var(--fx-ink)]'
-                  : 'bg-[var(--fx-ink)]/20'
+                  ? 'bg-[var(--fx-silk)]'
+                  : 'bg-[var(--fx-silk)]/25'
             }`}
             style={{ height: `${heightPct}%` }}
           />

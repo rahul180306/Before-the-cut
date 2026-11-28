@@ -1,7 +1,6 @@
-'use client';
+"use client";
 
 import React, { useEffect, useRef, useState } from 'react';
-import Image from 'next/image';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import {
@@ -12,8 +11,8 @@ import {
   User as UserIcon,
   X,
 } from 'lucide-react';
-import beforeTheCutLogo from '@/Before the Cut logo lockup.png';
-import { useAuth } from './AuthProvider';
+const beforeTheCutLogo = '/before-the-cut-logo.png';
+import { useAuth } from '@/components/AuthProvider';
 
 export function WorkspaceHeader() {
   const { isGuest, shop, signOut, exitGuestMode, saveShopDetails } = useAuth();
@@ -101,13 +100,7 @@ export function WorkspaceHeader() {
               aria-label="Before the Cut — Dashboard"
               className="fx-focus inline-flex shrink-0 items-center py-1 transition-opacity hover:opacity-85"
             >
-              <Image
-                src={beforeTheCutLogo}
-                alt="Before the Cut"
-                priority
-                referrerPolicy="no-referrer"
-                className="h-8 sm:h-10 w-auto object-contain"
-              />
+              <img src={beforeTheCutLogo} alt="Before the Cut" referrerPolicy="no-referrer" className="h-8 sm:h-10 w-auto object-contain" />
             </Link>
 
             <span
@@ -132,7 +125,7 @@ export function WorkspaceHeader() {
             </div>
           </div>
 
-          {/* Right: Single Account / Guest demo menu holding details, shop edit, and Sign out / Exit guest mode */}
+          {/* Right: Single Account menu holding owner details, shop edit, and Sign out */}
           <div ref={menuRef} className="relative shrink-0">
             <button
               type="button"

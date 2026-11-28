@@ -1,5 +1,3 @@
-'use client';
-
 import {
   collection,
   doc,
@@ -225,7 +223,9 @@ export async function ensureShopProfile(
         }
         const profile = buildInitialShopProfile({
           uid: user.uid,
-          displayName: user.displayName,
+          ...(user.displayName === undefined
+            ? {}
+            : { displayName: user.displayName }),
         });
         tx.set(shopRef, profile);
         return profile;
@@ -895,7 +895,8 @@ export async function addTicketRevision(
       tx.set(newRevRef, newRevision);
 
       for (let i = 0; i < (input.newTurns ?? []).length; i += 1) {
-        const t = input.newTurns![i];
+        const t = input.newTurns?.[i];
+        if (!t) continue;
         const turnId = `turn-${Date.now()}-${String(i + 1).padStart(3, '0')}`;
         const turnRef = doc(services.db, 'shops', shopId, 'tickets', ticketId, 'turns', turnId);
         const turnDoc: ConversationTurnRecord = {

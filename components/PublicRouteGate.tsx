@@ -1,16 +1,16 @@
-'use client';
+"use client";
 
-import React, { useEffect } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { useRouter } from 'next/navigation';
 import { resolveRouteAccess } from '@/lib/route-guards';
-import { useAuth } from './AuthProvider';
-import { AuthLoadingScreen } from './AuthLoadingScreen';
+import { useAuth } from '@/components/AuthProvider';
+import { AuthLoadingScreen } from '@/components/AuthLoadingScreen';
 
-export function PublicRouteGate({
-  children,
-}: {
-  children: React.ReactNode;
-}) {
+/**
+ * Signed-in visitors get bounced to their workspace, but only after hydration:
+ * server HTML must keep the real landing copy for crawlers and first paint.
+ */
+function PublicGateInner({ children }: { children: ReactNode }) {
   const { status, isGuest } = useAuth();
   const router = useRouter();
   const decision = resolveRouteAccess('landing', status, '/dashboard', isGuest);
@@ -18,7 +18,7 @@ export function PublicRouteGate({
 
   useEffect(() => {
     if (redirectTarget) {
-      router.replace(redirectTarget);
+      void router.replace(redirectTarget);
     }
   }, [redirectTarget, router]);
 
@@ -31,4 +31,18 @@ export function PublicRouteGate({
   }
 
   return <>{children}</>;
+}
+
+export function PublicRouteGate({ children }: { children: ReactNode }) {
+  const [mounted, setMounted] = useState(false);
+
+  useEffect(() => {
+    setMounted(true);
+  }, []);
+
+  if (!mounted) {
+    return <>{children}</>;
+  }
+
+  return <PublicGateInner>{children}</PublicGateInner>;
 }

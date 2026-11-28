@@ -1,104 +1,116 @@
-'use client';
+"use client";
 
-import { useEffect, useRef } from 'react';
 import { ExternalLink } from 'lucide-react';
 import { SITE_CONTENT } from '@/lib/content';
 import { BrandMark } from './BrandMark';
-
-const FOOTER_PRODUCT_LINE =
-  'Capture tailoring instructions and review them before cutting.';
+import { SewingScene } from './SewingScene';
 
 export function Footer() {
-  const { sectionLinks, repoHref } = SITE_CONTENT.footer;
-  const footerRef = useRef<HTMLElement | null>(null);
-  const stitchRef = useRef<HTMLSpanElement | null>(null);
-
-  useEffect(() => {
-    const el = footerRef.current;
-    const stitchEl = stitchRef.current;
-    if (!el || !stitchEl || typeof window === 'undefined') return;
-
-    const prefersReduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    if (prefersReduced || typeof IntersectionObserver === 'undefined') {
-      return;
-    }
-
-    const rect = el.getBoundingClientRect();
-    const alreadyVisible = rect.top < window.innerHeight && rect.bottom > 0;
-    if (alreadyVisible) {
-      return;
-    }
-
-    stitchEl.dataset.stitch = 'ready';
-
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((entry) => entry.isIntersecting)) {
-          stitchEl.dataset.stitch = 'drawn';
-          observer.disconnect();
-        }
-      },
-      { threshold: 0.2 }
-    );
-
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, []);
+  const {
+    tagline,
+    navLabel,
+    sectionLinks,
+    languages,
+    pilot,
+    credit,
+    repoLabel,
+    repoHref,
+  } = SITE_CONTENT.footer;
 
   return (
-    <footer
-      ref={footerRef}
-      className="bg-[var(--fx-charcoal)] text-[var(--fx-cream)]"
-    >
-      <div className="mx-auto max-w-[1600px] px-4 sm:px-8 lg:px-12 xl:px-14">
-        {/* Delicate closing divider with a single warm-gold running-stitch seam */}
-        <div
-          aria-hidden="true"
-          className="relative flex h-[3px] w-full items-center overflow-hidden"
-        >
-          <span className="block h-px w-full bg-[var(--fx-charcoal-line)]" />
-          <span
-            ref={stitchRef}
-            className="fx-footer-stitch absolute inset-y-0 left-0 my-auto h-[2px] w-28 sm:w-36"
-          />
-        </div>
+    <footer className="bg-[var(--fx-charcoal)] text-[var(--fx-cream)]">
+      <div className="w-full overflow-hidden pt-8 pb-6 sm:pt-10 sm:pb-8">
+        <SewingScene />
+      </div>
 
-        {/* Compact single-composition closing strip */}
-        <div className="flex flex-col gap-5 py-7 sm:py-8 lg:flex-row lg:items-center lg:justify-between lg:gap-10 lg:py-9">
-          <div className="flex flex-col gap-1.5 sm:gap-2">
+      <div className="mx-auto max-w-[1600px] px-4 sm:px-8 lg:px-12 xl:px-14">
+        {/* Brand + navigation */}
+        <div className="grid grid-cols-1 gap-y-12 gap-x-10 border-t border-[var(--fx-charcoal-line)] py-12 sm:py-14 lg:grid-cols-12 lg:gap-x-16 lg:py-16">
+          <div className="space-y-5 lg:col-span-5">
             <BrandMark variant="dark" />
-            <p className="max-w-[44ch] text-[14px] leading-relaxed text-[#D2CBC1] sm:text-[15px]">
-              {FOOTER_PRODUCT_LINE}
+            <p className="max-w-md text-[15px] leading-relaxed text-[var(--fx-charcoal-muted)] sm:text-base">
+              {tagline}
             </p>
+            <div className="flex flex-wrap items-center gap-3 pt-1">
+              <span className="inline-flex items-center rounded-full border border-[var(--fx-charcoal-line)] px-3 py-1.5 text-[11px] font-semibold tracking-[0.08em] uppercase text-[var(--fx-charcoal-muted)]">
+                {credit}
+              </span>
+              <a
+                href={repoHref}
+                target="_blank"
+                rel="noreferrer"
+                className="fx-focus-dark group inline-flex items-center gap-1.5 rounded-full border border-[var(--fx-charcoal-line)] px-3 py-1.5 text-[13px] font-medium text-[var(--fx-cream)] transition-colors duration-150 hover:border-[var(--fx-lilac)]/60 hover:text-[var(--fx-lilac)]"
+              >
+                <span>{repoLabel}</span>
+                <ExternalLink
+                  className="h-3.5 w-3.5 transition-transform duration-200 group-hover:-translate-y-0.5 group-hover:translate-x-0.5"
+                  strokeWidth={2}
+                  aria-hidden="true"
+                />
+              </a>
+            </div>
           </div>
 
-          <nav
-            aria-label="Footer navigation"
-            className="flex flex-wrap items-center gap-x-6 gap-y-1.5 sm:gap-x-8"
-          >
-            {sectionLinks.map((link) => (
-              <a
-                key={link.href}
-                href={link.href}
-                className="fx-focus-dark inline-flex min-h-[40px] items-center whitespace-nowrap text-[14px] font-medium tracking-[0.01em] text-[#DED8CE] underline decoration-transparent underline-offset-[6px] transition-colors duration-150 hover:text-[var(--fx-cream)] hover:decoration-[var(--fx-gold)] sm:text-[15px]"
-              >
-                {link.label}
-              </a>
-            ))}
+          <nav aria-label={navLabel} className="lg:col-span-7">
+            <div className="grid grid-cols-1 gap-x-8 gap-y-10 sm:grid-cols-3 lg:gap-x-10">
+              <div>
+                <h2 className="text-[11px] font-semibold tracking-[0.14em] uppercase text-[var(--fx-lilac)]">
+                  On this page
+                </h2>
+                <ul className="mt-4 space-y-2.5">
+                  {sectionLinks.map((link) => (
+                    <li key={link.href}>
+                      <a
+                        href={link.href}
+                        className="fx-focus-dark text-[15px] text-[var(--fx-charcoal-muted)] transition-colors duration-150 hover:text-[var(--fx-cream)]"
+                      >
+                        {link.label}
+                      </a>
+                    </li>
+                  ))}
+                </ul>
+              </div>
 
-            <a
-              href={repoHref}
-              target="_blank"
-              rel="noreferrer"
-              className="fx-focus-dark group inline-flex min-h-[40px] items-center gap-1.5 whitespace-nowrap text-[14px] font-medium tracking-[0.01em] text-[#DED8CE] underline decoration-transparent underline-offset-[6px] transition-colors duration-150 hover:text-[var(--fx-cream)] hover:decoration-[var(--fx-gold)] sm:text-[15px]"
-            >
-              <span>GitHub</span>
-              <ExternalLink
-                className="h-3.5 w-3.5 shrink-0 text-[var(--fx-gold)]/85 transition-transform duration-150 group-hover:-translate-y-0.5 group-hover:translate-x-0.5 motion-reduce:transform-none"
-                strokeWidth={2}
-                aria-hidden="true"
-              />
-            </a>
+              <div>
+                <h2 className="text-[11px] font-semibold tracking-[0.14em] uppercase text-[var(--fx-lilac)]">
+                  Six languages
+                </h2>
+                <ul className="mt-4 space-y-2.5">
+                  {languages.map((lang) => (
+                    <li
+                      key={lang.id}
+                      className="flex items-baseline gap-2 text-[15px] text-[var(--fx-charcoal-muted)]"
+                    >
+                      <span style={{ fontFamily: lang.font }} className="text-[var(--fx-cream)]">
+                        {lang.native}
+                      </span>
+                      <span className="text-[13px]">{lang.label}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+
+              <div>
+                <h2 className="text-[11px] font-semibold tracking-[0.14em] uppercase text-[var(--fx-lilac)]">
+                  {pilot.kicker}
+                </h2>
+                <ul className="mt-4 space-y-3.5">
+                  {pilot.targets.map((target) => (
+                    <li key={target.value} className="flex items-baseline gap-2.5">
+                      <span className="shrink-0 font-serif text-[22px] leading-none text-[var(--fx-gold)]">
+                        {target.value}
+                      </span>
+                      <span className="text-[13px] leading-snug text-[var(--fx-charcoal-muted)]">
+                        {target.label}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+                <p className="mt-4 text-[12px] leading-relaxed text-[var(--fx-charcoal-muted)]/80">
+                  {pilot.scope}
+                </p>
+              </div>
+            </div>
           </nav>
         </div>
       </div>

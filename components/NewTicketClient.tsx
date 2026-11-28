@@ -1,4 +1,5 @@
-'use client';
+"use client";
+
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
@@ -329,15 +330,15 @@ function NewTicketInner() {
           timezone,
           capturedAt: captureIso,
         }),
-        signal,
+        signal: signal ?? null,
       });
 
       const rawPayload = (await response.json().catch(() => null)) as
         | Record<string, unknown>
         | null;
       const serverError =
-        rawPayload && typeof rawPayload.error === 'string' && rawPayload.error.trim()
-          ? rawPayload.error.trim()
+        rawPayload && typeof rawPayload['error'] === 'string' && rawPayload['error'].trim()
+          ? rawPayload['error'].trim()
           : '';
 
       if (!response.ok) {
@@ -412,6 +413,10 @@ function NewTicketInner() {
       setVoiceError(null);
 
       const latestTurn = targetTurns[targetTurns.length - 1];
+      if (!latestTurn) {
+        setDraftSyncStatus('needs-manual-review');
+        return;
+      }
       const langHint =
         targetTurns.length === 1
           ? latestTurn.spokenLanguageCode
@@ -1045,7 +1050,7 @@ function NewTicketInner() {
       setPendingSwitch('dashboard');
       return;
     }
-    router.push('/dashboard');
+    void router.push('/dashboard');
   }, [recordingState, router]);
 
   const handleConfirmSwitchStopAndKeep = useCallback(() => {
@@ -1066,7 +1071,7 @@ function NewTicketInner() {
       setPreviousCaptureView('manual');
       setView('manual');
     } else if (target === 'dashboard') {
-      router.push('/dashboard');
+      void router.push('/dashboard');
     }
   }, [cancelRecording, pendingSwitch, router]);
 
@@ -1338,7 +1343,7 @@ function NewTicketInner() {
         modeAction,
       });
 
-      router.replace(`/tickets/${created.ticket.ticketId}`);
+      await router.replace(`/tickets/${created.ticket.ticketId}`);
     } catch (err) {
       setSaveError(
         err instanceof Error

@@ -1,19 +1,29 @@
-'use client';
+"use client";
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import Link from 'next/link';
-import { useRouter } from 'next/navigation';
 import { MotionConfig, motion } from 'motion/react';
 import {
   AlertTriangle,
   ArrowRight,
-  Plus,
   RotateCcw,
   Scissors,
-  Search,
   X,
 } from 'lucide-react';
-import { useAuth } from './AuthProvider';
+import Link from 'next/link';
+import { useRouter } from 'next/navigation';
+import { useAuth } from '@/components/AuthProvider';
+import {
+  BenchTape,
+  CountUp,
+  deadlineThreadClass,
+  GoldPin,
+  HoldStamp,
+  RULED_PAPER,
+  TagString,
+  VoiceNoteBubble,
+} from '@/components/queue/QueueBits';
+import { TailorShears } from '@/components/signin/TailorShears';
+import stitchArt from '@/assets/steps/stitch.png.asset.json';
 import { ProtectedWorkspaceShell } from './ProtectedWorkspaceShell';
 import { subscribeTickets } from '@/lib/ticket-store';
 import { FirestoreDiagnosticError } from '@/lib/firebase';
@@ -117,6 +127,7 @@ export function DashboardView({
         window.clearTimeout(timeoutClear);
       };
     }
+    return undefined;
   }, [tickets]);
 
   const effectiveNow = useMemo(() => now ?? new Date(), [now]);
@@ -191,7 +202,28 @@ export function DashboardView({
     },
   ];
 
+  const garmentChips = Array.from(
+    new Set(
+      tickets
+        .map((t) => (t.garment || '').trim().split(/\s+/).pop() || '')
+        .filter(Boolean)
+        .map((w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase())
+    )
+  ).slice(0, 6);
+
   const filterKey = `${queueFilter}::${searchQuery.trim().toLowerCase()}`;
+
+  const benchPins = tickets
+    .map((t) => ({ t, meta: getTicketDeadlineMeta(t, shop.timezone, effectiveNow) }))
+    .filter(({ meta }) => meta.isDueToday || (meta.isOverdue && meta.hasPickup))
+    .map(({ t, meta }) => ({ ticketId: t.ticketId, ticketNumber: t.ticketNumber, pickupDeadline: t.pickupDeadline, overdue: meta.isOverdue, garment: t.garment }));
+
+  const latestChange = [...tickets]
+    .filter((t) => t.latestRevisionNumber > 1 && t.status !== 'Completed')
+    .sort((a, b) => b.instructionAt.localeCompare(a.instructionAt))[0];
+
+  const openTicket = (ticketId: string) =>
+    void router.push(`/tickets/${ticketId}`);
 
   return (
     <MotionConfig reducedMotion="user">
@@ -213,6 +245,13 @@ export function DashboardView({
                       ? `${summary.needsReview} ${summary.needsReview === 1 ? 'ticket needs' : 'tickets need'} review before cutting · ${summary.total} total`
                       : `${summary.total} ${summary.total === 1 ? 'ticket' : 'tickets'} in your shop queue`}
             </p>
+            {!loading && !error && latestChange && (
+              <VoiceNoteBubble
+                label={latestChange.ticketNumber}
+                text={latestChange.latestFields.method || latestChange.latestInstructionSummary}
+                time={formatShopTimestamp(latestChange.instructionAt, shop.timezone)}
+              />
+            )}
           </div>
 
           {!loading && !error && hasTickets && (
@@ -220,7 +259,7 @@ export function DashboardView({
               href="/tickets/new"
               className="fx-focus inline-flex min-h-[44px] w-full sm:w-auto items-center justify-center gap-2 rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-ink)] px-5 py-2.5 text-sm sm:text-[15px] font-bold text-[var(--fx-cream)] whitespace-nowrap shrink-0 transition-all duration-150 hover:-translate-y-0.5 hover:bg-[#2A2724] hover:shadow-[3px_3px_0_0_var(--fx-gold)] active:translate-y-0"
             >
-              <Plus className="h-4 w-4 text-[var(--fx-gold)]" strokeWidth={2.4} aria-hidden="true" />
+              <TailorShears className="h-4 w-10 text-[var(--fx-gold)]" />
               <span>New ticket</span>
             </Link>
           )}
@@ -307,11 +346,9 @@ export function DashboardView({
             aria-label="Empty ticket queue"
             className="mt-8 rounded-[14px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-cream-card)] px-6 py-12 sm:px-10 sm:py-14 text-center fx-editorial-shadow-sm"
           >
-            <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-[10px] border border-[var(--fx-ink)]/25 bg-[var(--fx-cream)]">
-              <Scissors className="h-6 w-6 text-[var(--fx-ink)]" strokeWidth={1.8} aria-hidden="true" />
-            </div>
+            <img src={stitchArt.url} alt="" aria-hidden="true" width={220} height={220} className="mx-auto h-44 w-auto object-contain sm:h-52" />
             <h2 className="mt-4 text-xl sm:text-2xl font-extrabold tracking-[-0.02em] text-[var(--fx-ink)]">
-              No tickets yet
+              Bench is clear — no orders waiting
             </h2>
             <p className="mx-auto mt-2 max-w-md text-sm sm:text-[15px] leading-relaxed text-[var(--fx-ink-muted)]">
               Create your first ticket to save a customer&apos;s alteration instructions.
@@ -321,7 +358,7 @@ export function DashboardView({
                 href="/tickets/new"
                 className="fx-focus inline-flex min-h-[44px] items-center justify-center gap-2 rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-ink)] px-6 py-3 text-[15px] font-bold text-[var(--fx-cream)] whitespace-nowrap transition-all duration-150 hover:-translate-y-0.5 hover:bg-[#2A2724] hover:shadow-[3px_3px_0_0_var(--fx-gold)] active:translate-y-0"
               >
-                <Plus className="h-4 w-4 text-[var(--fx-gold)]" strokeWidth={2.4} aria-hidden="true" />
+                <TailorShears className="h-4 w-10 text-[var(--fx-gold)]" />
                 <span>New ticket</span>
               </Link>
             </div>
@@ -334,21 +371,26 @@ export function DashboardView({
             {/* Three compact, clickable live queue summaries */}
             <section
               aria-label="Queue overview"
-              className="mt-6 grid grid-cols-1 gap-3 sm:grid-cols-3"
+              className="mt-10 grid grid-cols-1 gap-x-4 gap-y-9 sm:grid-cols-3"
             >
               {summaryCards.map((card) => {
                 const active = queueFilter === card.key;
                 const isDarkActive = active && card.key === 'Ready for work';
                 return (
-                  <button
+                  <motion.button
                     key={card.key}
                     type="button"
                     aria-pressed={active}
                     onClick={() => toggleSummaryFilter(card.key)}
-                    className={`fx-focus group flex min-h-[84px] flex-col justify-between rounded-[10px] border-[1.5px] px-4 py-3.5 text-left transition-all duration-150 active:translate-y-px ${
+                    style={{ transformOrigin: '50% -20px' }}
+                    animate={active ? { rotate: [0, -4, 3, -1.5, 0] } : { rotate: 0 }}
+                    whileHover={{ rotate: 2 }}
+                    transition={{ duration: 0.7 }}
+                    className={`fx-focus group relative flex min-h-[84px] flex-col justify-between rounded-[10px] rounded-t-[22px] border-[1.5px] px-4 pb-3.5 pt-5 text-left shadow-[2px_3px_0_0_var(--fx-ink)] transition-colors duration-150 ${
                       active ? card.activeClass : card.idleAccentClass
                     }`}
                   >
+                    <TagString />
                     <div className="flex items-baseline justify-between gap-2">
                       <span
                         className={`text-sm font-bold ${
@@ -376,7 +418,7 @@ export function DashboardView({
                           isDarkActive ? 'text-[var(--fx-cream)]' : 'text-[var(--fx-ink)]'
                         }`}
                       >
-                        {card.count}
+                        <CountUp value={card.count} />
                       </span>
                       <span
                         className={`text-xs truncate ${
@@ -386,16 +428,18 @@ export function DashboardView({
                         {card.detail}
                       </span>
                     </div>
-                  </button>
+                  </motion.button>
                 );
               })}
             </section>
 
+            <BenchTape pins={benchPins} now={effectiveNow} timeZone={shop.timezone} onOpen={openTicket} />
+
             {/* Search + compact status control + active filter clear */}
-            <div className="mt-6 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-              <div className="relative w-full sm:max-w-md">
-                <Search
-                  className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--fx-ink-muted)]"
+            <div className="mt-8 flex flex-col gap-3 sm:flex-row sm:items-center">
+              <div className="relative w-full sm:max-w-xl sm:flex-1">
+                <Scissors
+                  className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 -rotate-90 text-[var(--fx-silk)]"
                   aria-hidden="true"
                 />
                 <input
@@ -438,6 +482,29 @@ export function DashboardView({
               </div>
             </div>
 
+            {garmentChips.length > 1 && (
+              <div className="mt-3 flex flex-wrap items-center gap-2" aria-label="Quick garment search">
+                {garmentChips.map((g) => {
+                  const on = searchQuery.trim().toLowerCase() === g.toLowerCase();
+                  return (
+                    <button
+                      key={g}
+                      type="button"
+                      aria-pressed={on}
+                      onClick={() => setSearchQuery(on ? '' : g)}
+                      className={`fx-focus rounded-full border border-dashed px-3 py-1 text-xs font-bold transition-colors duration-150 ${
+                        on
+                          ? 'border-[var(--fx-ink)] bg-[var(--fx-silk)] text-[var(--fx-cream)]'
+                          : 'border-[var(--fx-ink)]/40 bg-[var(--fx-cream-card)] text-[var(--fx-ink)] hover:border-[var(--fx-ink)]'
+                      }`}
+                    >
+                      {g}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
             {/* Active filter status line */}
             {hasActiveFilters && (
               <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs font-medium text-[var(--fx-ink-muted)]">
@@ -459,6 +526,7 @@ export function DashboardView({
             >
               {filteredTickets.length === 0 ? (
                 <div className="rounded-[12px] border border-[var(--fx-ink-line)] bg-[var(--fx-cream-card)] px-6 py-10 text-center">
+                  <img src={stitchArt.url} alt="" aria-hidden="true" width={160} height={160} className="mx-auto mb-3 h-32 w-auto object-contain opacity-90" />
                   <h2 className="text-base font-extrabold text-[var(--fx-ink)]">
                     No matching tickets
                   </h2>
@@ -478,6 +546,7 @@ export function DashboardView({
                 <>
                   {/* Desktop Table (1024px+, optimal at 1440px with zero sideways scrolling) */}
                   <div className="hidden lg:block rounded-[12px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-cream-card)] overflow-hidden fx-editorial-shadow-sm">
+                    <div aria-hidden="true" className="h-2 border-b border-[var(--fx-ink)] bg-[var(--fx-gold)] [background-image:repeating-linear-gradient(90deg,var(--fx-ink)_0_1px,transparent_1px_10px)] opacity-80" />
                     <table className="w-full table-fixed border-collapse text-left">
                       <thead>
                         <tr className="border-b border-[var(--fx-ink)]/25 bg-[var(--fx-cream)] text-xs font-bold text-[var(--fx-ink-muted)]">
@@ -503,7 +572,9 @@ export function DashboardView({
                               initial={justUpdated ? { opacity: 0.72, y: 3 } : false}
                               animate={{ opacity: 1, y: 0 }}
                               transition={{ duration: 0.18, ease: EASE_SETTLE }}
-                              onClick={() => router.push(action.href)}
+                              onClick={() =>
+                                void router.push(`/tickets/${ticket.ticketId}`)
+                              }
                               className={`group cursor-pointer transition-[background-color,box-shadow] duration-150 focus-within:bg-[var(--fx-lilac)]/35 focus-within:shadow-[inset_0_0_0_1.5px_var(--fx-ink)] hover:bg-[var(--fx-lilac)]/20 ${
                                 justUpdated
                                   ? 'bg-[var(--fx-lilac)]/30'
@@ -513,8 +584,10 @@ export function DashboardView({
                               }`}
                             >
                               {/* Ticket number + revision metadata */}
-                              <td className="py-4 pl-5 pr-3 align-top">
-                                <span className="font-mono text-sm font-extrabold tabular-nums text-[var(--fx-ink)] whitespace-nowrap">
+                              <td className="relative py-4 pl-5 pr-3 align-top">
+                                <span aria-hidden="true" className={`absolute inset-y-2 left-1.5 w-1 rounded-full ${deadlineThreadClass(deadline, ticket.pickupDeadline, effectiveNow)}`} />
+                                <span className="inline-flex items-center gap-2 font-mono text-sm font-extrabold tabular-nums text-[var(--fx-ink)] whitespace-nowrap">
+                                  <GoldPin className="transition-transform duration-150 group-hover:-translate-y-0.5" />
                                   {ticket.ticketNumber}
                                 </span>
                                 <p
@@ -544,9 +617,12 @@ export function DashboardView({
                                   {ticket.latestInstructionSummary}
                                 </p>
                                 {action.isChangedAwaitingReview && (
-                                  <p className="mt-1.5 text-xs font-bold text-[var(--fx-lilac-ink)]">
-                                    Updated instruction — review before cutting
-                                  </p>
+                                  <div className="mt-1.5 flex flex-wrap items-center gap-2">
+                                    <p className="text-xs font-bold text-[var(--fx-lilac-ink)]">
+                                      Updated instruction — review before cutting
+                                    </p>
+                                    <HoldStamp />
+                                  </div>
                                 )}
                               </td>
 
@@ -600,7 +676,7 @@ export function DashboardView({
                               {/* Next Action */}
                               <td className="py-4 pl-3 pr-5 align-top text-right">
                                 <Link
-                                  href={action.href}
+                                  href={`/tickets/${ticket.ticketId}`}
                                   onClick={(e) => e.stopPropagation()}
                                   className={`fx-focus inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-[7px] px-3 py-1.5 text-xs font-bold whitespace-nowrap transition-colors duration-150 ${
                                     action.isChangedAwaitingReview
@@ -636,12 +712,17 @@ export function DashboardView({
                           initial={justUpdated ? { opacity: 0.72, y: 4 } : false}
                           animate={{ opacity: 1, y: 0 }}
                           transition={{ duration: 0.18, ease: EASE_SETTLE }}
-                          className={`flex flex-col justify-between rounded-[12px] border-[1.5px] border-[var(--fx-ink)] p-4 fx-editorial-shadow-xs transition-colors duration-150 ${
+                          whileHover={{ rotate: 0, y: -2 }}
+                          style={{ rotate: ticket.ticketNumber.length % 2 ? -0.6 : 0.6 }}
+                          className={`relative flex flex-col justify-between rounded-[12px] border-[1.5px] border-[var(--fx-ink)] p-4 pt-5 fx-editorial-shadow-xs transition-colors duration-150 ${RULED_PAPER} ${
                             action.isChangedAwaitingReview
                               ? 'bg-[#F8F0FF]'
                               : 'bg-[var(--fx-cream-card)]'
                           }`}
                         >
+                          <GoldPin className="absolute left-1/2 -top-1.5 -translate-x-1/2" />
+                          <span aria-hidden="true" className={`absolute inset-y-3 left-1 w-1 rounded-full ${deadlineThreadClass(deadline, ticket.pickupDeadline, effectiveNow)}`} />
+                          {action.isChangedAwaitingReview && <HoldStamp className="absolute right-3 -top-3 bg-[var(--fx-cream-card)]" />}
                           <div>
                             {/* Top row: Ticket # + Revision label + Status */}
                             <div className="flex items-start justify-between gap-2">
@@ -727,7 +808,7 @@ export function DashboardView({
                           {/* Primary per-card action (>= 44px touch height) */}
                           <div className="mt-4 pt-1">
                             <Link
-                              href={action.href}
+                              href={`/tickets/${ticket.ticketId}`}
                               className={`fx-focus flex min-h-[44px] w-full items-center justify-center gap-2 rounded-[8px] border-[1.5px] px-4 py-2.5 text-sm font-bold whitespace-nowrap transition-colors duration-150 ${
                                 action.isChangedAwaitingReview
                                   ? 'border-[var(--fx-ink)] bg-[var(--fx-lilac)] text-[var(--fx-lilac-ink)] active:bg-[var(--fx-ink)] active:text-[var(--fx-cream)]'
@@ -781,7 +862,7 @@ function DashboardInner() {
         if (!active) return;
         const code = err instanceof FirestoreDiagnosticError ? err.code : undefined;
         setError({
-          code,
+          ...(code ? { code } : {}),
           message:
             storageMode === 'preview'
               ? 'We could not read the local guest demo queue in this browser.'

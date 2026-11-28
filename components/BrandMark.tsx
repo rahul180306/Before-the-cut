@@ -1,10 +1,8 @@
-'use client';
+"use client";
 
-import Image from 'next/image';
 import { SITE_CONTENT } from '@/lib/content';
-import beforeTheCutLogoImg from '@/Before the Cut logo lockup.png';
-
-const BEFORE_THE_CUT_LOGO_LIGHT = '/assets/before-the-cut-logo-light.png';
+const beforeTheCutLogo = '/before-the-cut-logo.png';
+import beforeTheCutLogoLight from '@/assets/before-the-cut-logo-light.png.asset.json';
 
 interface BrandMarkProps {
   variant?: 'light' | 'dark';
@@ -22,23 +20,14 @@ export function BrandMark({ variant = 'light' }: BrandMarkProps) {
       }`}
     >
       {/* Same wordmark as the header logo; the dark version ships as a light cream file */}
-      {isDark ? (
-        <Image
-          src={BEFORE_THE_CUT_LOGO_LIGHT}
-          alt={SITE_CONTENT.brand.name}
-          width={2172}
-          height={724}
-          referrerPolicy="no-referrer"
-          className="h-12 max-w-[290px] sm:h-14 sm:max-w-[330px] w-auto object-contain transition-transform duration-200 group-hover:-translate-y-0.5"
-        />
-      ) : (
-        <Image
-          src={beforeTheCutLogoImg}
-          alt={SITE_CONTENT.brand.name}
-          referrerPolicy="no-referrer"
-          className="h-10 max-w-[190px] w-auto object-contain transition-transform duration-200 group-hover:-translate-y-0.5"
-        />
-      )}
+      <img
+        src={isDark ? beforeTheCutLogoLight.url : beforeTheCutLogo}
+        alt={SITE_CONTENT.brand.name}
+        referrerPolicy="no-referrer"
+        className={`w-auto object-contain transition-transform duration-200 group-hover:-translate-y-0.5 ${
+          isDark ? 'h-12 max-w-[290px] sm:h-14 sm:max-w-[330px]' : 'h-10 max-w-[190px]'
+        }`}
+      />
     </a>
   );
 }

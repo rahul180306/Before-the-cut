@@ -1,13 +1,9 @@
-@import url("https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Manrope:wght@400;500;600;700;800&family=Noto+Sans+Bengali:wght@400;600;700&family=Noto+Sans+Devanagari:wght@400;600;700&family=Noto+Sans+Kannada:wght@400;600;700&family=Noto+Sans+Malayalam:wght@400;600;700&family=Noto+Sans+Tamil:wght@400;500;600;700&family=Noto+Sans+Telugu:wght@400;600;700&display=swap");
 @import "tailwindcss";
 @import "tw-animate-css";
 
-:root {
-  --font-manrope: "Manrope";
-  --font-instrument-serif: "Instrument Serif";
-  --font-noto-tamil: "Noto Sans Tamil";
 
-  /* Editorial palette tokens */
+:root {
+  /* FlowerX core editorial tokens — easy to adapt once the product brief evolves */
   --fx-cream: #FBF8E9;
   --fx-cream-card: #FFFDF4;
   --fx-ink: #1E1C1A;
@@ -17,6 +13,12 @@
   --fx-lilac-ink: #2C2135;
   --fx-lilac-deep: #B386D3;
   --fx-gold: #F2BD42;
+  --fx-wood: #B97E4B;
+  --fx-wood-grain: #A96E3D;
+  --fx-wood-dark: #7A4A26;
+  --fx-mat: #2F5D50;
+  --fx-mat-line: rgb(255 255 255 / 0.08);
+  --fx-mat-ink: #F6EEDC;
   --fx-silk: #C2187A;
   --fx-charcoal: #181715;
   --fx-charcoal-line: rgba(251, 248, 233, 0.16);
@@ -24,9 +26,9 @@
 }
 
 @theme inline {
-  --font-sans: var(--font-manrope), var(--font-noto-tamil), ui-sans-serif, system-ui, -apple-system, sans-serif;
-  --font-serif: var(--font-instrument-serif), Georgia, "Times New Roman", serif;
-  --font-tamil: var(--font-noto-tamil), var(--font-manrope), ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "Manrope", "Noto Sans Tamil", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-serif: "Instrument Serif", Georgia, "Times New Roman", serif;
+  --font-tamil: "Noto Sans Tamil", "Manrope", ui-sans-serif, system-ui, sans-serif;
 }
 
 html {
@@ -69,7 +71,7 @@ body {
   border-radius: 4px;
 }
 
-/* Scissors mark rocking open and closed */
+/* Scissors mark rocking open and closed as it travels */
 @keyframes fx-snip {
   0%, 100% {
     rotate: -4deg;
@@ -117,39 +119,3 @@ body {
     transform: none !important;
   }
 }
-
-/* Compact footer decorative running-stitch seam (compositor-only, draws once) */
-.fx-footer-stitch {
-  background-image: repeating-linear-gradient(
-    90deg,
-    var(--fx-gold) 0 7px,
-    transparent 7px 12px
-  );
-  transform-origin: left center;
-  transform: scaleX(1);
-  opacity: 0.9;
-  transition:
-    transform 720ms cubic-bezier(0.16, 1, 0.3, 1),
-    opacity 520ms ease-out;
-}
-
-.fx-footer-stitch[data-stitch='ready'] {
-  transform: scaleX(0);
-  opacity: 0.2;
-}
-
-.fx-footer-stitch[data-stitch='drawn'] {
-  transform: scaleX(1);
-  opacity: 0.9;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .fx-footer-stitch,
-  .fx-footer-stitch[data-stitch='ready'],
-  .fx-footer-stitch[data-stitch='drawn'] {
-    transition: none !important;
-    transform: scaleX(1) !important;
-    opacity: 0.9 !important;
-  }
-}
-

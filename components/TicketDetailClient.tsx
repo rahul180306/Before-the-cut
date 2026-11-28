@@ -1,12 +1,23 @@
-'use client';
+"use client";
 
 import React, { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
+
+import { motion, useReducedMotion } from 'motion/react';
+import { GoldPin, HoldStamp } from '@/components/queue/QueueBits';
+import {
+  FADED_SWATCH,
+  PERFORATION,
+  ReadyStamp,
+  SILK_SWATCH,
+  TapeMeasure,
+} from '@/components/ticket/TicketBits';
+import { TailorShears } from '@/components/signin/TailorShears';
 import {
   AlertTriangle,
   ArrowLeft,
+  ArrowRight,
   CalendarClock,
-  Check,
   CheckCircle2,
   Clock,
   History,
@@ -14,7 +25,7 @@ import {
   Pencil,
   RefreshCw,
 } from 'lucide-react';
-import { useAuth } from './AuthProvider';
+import { useAuth } from '@/components/AuthProvider';
 import { ProtectedWorkspaceShell } from './ProtectedWorkspaceShell';
 import {
   addTicketRevision,
@@ -29,6 +40,7 @@ import {
   StaleRevisionError,
   toDatetimeLocalValue,
   type RevisionStatus,
+  type ShopProfile,
   type TicketDetail,
   type TicketStatus,
 } from '@/lib/types';
@@ -67,7 +79,7 @@ function TicketDetailInner({ ticketId }: { ticketId: string }) {
   const [notFound, setNotFound] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
 
-  const [actionBusy, setActionBusy] = useState<'confirm' | 'correct' | 'complete' | 'refresh' | null>(null);
+  const [actionBusy, setActionBusy] = useState<TicketActionBusy>(null);
   const [staleConflictMessage, setStaleConflictMessage] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionSuccess, setActionSuccess] = useState<string | null>(null);
@@ -229,14 +241,9 @@ function TicketDetailInner({ ticketId }: { ticketId: string }) {
     );
   }
 
-  const { ticket, revisions } = detail;
+  const { ticket } = detail;
   // Revisions are sorted descending by revisionNumber
-  const currentRevision = revisions[0] ?? null;
-  const previousRevision = revisions[1] ?? null;
   const viewedRevisionNumber = ticket.latestRevisionNumber;
-  const isConfirmedAtViewed =
-    ticket.confirmedRevisionNumber === viewedRevisionNumber &&
-    (ticket.status === 'Ready for work' || ticket.status === 'Completed');
 
   const handleConfirmViewedRevision = async () => {
     setActionBusy('confirm');
@@ -352,6 +359,102 @@ function TicketDetailInner({ ticketId }: { ticketId: string }) {
     }
   };
 
+  return (
+    <TicketDetailView
+      shop={shop}
+      detail={detail}
+      actionBusy={actionBusy}
+      staleConflictMessage={staleConflictMessage}
+      actionError={actionError}
+      actionSuccess={actionSuccess}
+      correcting={correcting}
+      form={{
+        garment: editGarment,
+        alteration: editAlteration,
+        amount: editAmount,
+        unit: editUnit,
+        method: editMethod,
+        pickup: editPickup,
+        notes: editNotes,
+      }}
+      onFormChange={(patch) => {
+        if (patch.garment !== undefined) setEditGarment(patch.garment);
+        if (patch.alteration !== undefined) setEditAlteration(patch.alteration);
+        if (patch.amount !== undefined) setEditAmount(patch.amount);
+        if (patch.unit !== undefined) setEditUnit(patch.unit);
+        if (patch.method !== undefined) setEditMethod(patch.method);
+        if (patch.pickup !== undefined) setEditPickup(patch.pickup);
+        if (patch.notes !== undefined) setEditNotes(patch.notes);
+      }}
+      onToggleCorrecting={() => {
+        setActionError(null);
+        setCorrecting((prev) => !prev);
+      }}
+      onCancelCorrecting={() => setCorrecting(false)}
+      onRefresh={() => void loadTicket(true)}
+      onConfirm={() => void handleConfirmViewedRevision()}
+      onSaveCorrection={(e) => void handleSaveCorrection(e)}
+      onMarkCompleted={() => void handleMarkCompleted()}
+    />
+  );
+}
+
+export type TicketActionBusy = 'confirm' | 'correct' | 'complete' | 'refresh' | null;
+
+export interface CorrectionFormValues {
+  garment: string;
+  alteration: string;
+  amount: string;
+  unit: string;
+  method: string;
+  pickup: string;
+  notes: string;
+}
+
+export interface TicketDetailViewProps {
+  shop: Pick<ShopProfile, 'timezone'>;
+  detail: TicketDetail;
+  actionBusy: TicketActionBusy;
+  staleConflictMessage: string | null;
+  actionError: string | null;
+  actionSuccess: string | null;
+  correcting: boolean;
+  form: CorrectionFormValues;
+  onFormChange: (patch: Partial<CorrectionFormValues>) => void;
+  onToggleCorrecting: () => void;
+  onCancelCorrecting: () => void;
+  onRefresh: () => void;
+  onConfirm: () => void;
+  onSaveCorrection: (e: React.FormEvent) => void;
+  onMarkCompleted: () => void;
+}
+
+/** Presentational order-ticket screen; data and actions come from props. */
+export function TicketDetailView({
+  shop,
+  detail,
+  actionBusy,
+  staleConflictMessage,
+  actionError,
+  actionSuccess,
+  correcting,
+  form,
+  onFormChange,
+  onToggleCorrecting,
+  onCancelCorrecting,
+  onRefresh,
+  onConfirm,
+  onSaveCorrection,
+  onMarkCompleted,
+}: TicketDetailViewProps) {
+  const reduce = useReducedMotion();
+  const { ticket, revisions } = detail;
+  const currentRevision = revisions[0] ?? null;
+  const previousRevision = revisions[1] ?? null;
+  const viewedRevisionNumber = ticket.latestRevisionNumber;
+  const isConfirmedAtViewed =
+    ticket.confirmedRevisionNumber === viewedRevisionNumber &&
+    (ticket.status === 'Ready for work' || ticket.status === 'Completed');
   const referenceLabel =
     ticket.customerReference || ticket.customerName || 'Walk-in customer';
 
@@ -370,7 +473,7 @@ function TicketDetailInner({ ticketId }: { ticketId: string }) {
         <button
           type="button"
           disabled={actionBusy !== null}
-          onClick={() => void loadTicket(true)}
+          onClick={() => onRefresh()}
           className="fx-focus inline-flex items-center gap-1.5 rounded-[7px] border-[1.5px] border-[var(--fx-ink)]/35 bg-[var(--fx-cream-card)] px-3 py-1.5 text-xs font-bold text-[var(--fx-ink)] hover:border-[var(--fx-ink)] disabled:opacity-55"
         >
           <RefreshCw
@@ -382,7 +485,18 @@ function TicketDetailInner({ ticketId }: { ticketId: string }) {
       </div>
 
       {/* Ticket title & status bar */}
-      <div className="flex flex-col gap-4 border-b border-[var(--fx-ink-line)] pb-6 sm:flex-row sm:items-end sm:justify-between">
+      <div className="relative flex flex-col gap-4 overflow-visible rounded-[14px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-cream-card)] px-5 pb-8 pt-7 pl-8 sm:flex-row sm:items-end sm:justify-between sm:px-8 sm:pl-11 fx-editorial-shadow-sm">
+        <span aria-hidden="true" className={`pointer-events-none absolute inset-y-3 left-2.5 w-2.5 ${PERFORATION}`} />
+        <span aria-hidden="true" className="pointer-events-none absolute inset-y-0 left-6 border-l-[1.5px] border-dashed border-[var(--fx-ink)]/30 sm:left-8" />
+        <GoldPin className="absolute -top-1.5 left-12 h-4 w-4 sm:left-1/2 sm:-translate-x-1/2" />
+        <TapeMeasure className="absolute inset-x-0 bottom-0 rounded-b-[12px]" />
+        <div className="absolute -top-4 right-5 sm:right-8">
+          {ticket.status === 'Completed' ? null : isConfirmedAtViewed ? (
+            <ReadyStamp />
+          ) : (
+            <HoldStamp big />
+          )}
+        </div>
         <div>
           <div className="flex flex-wrap items-center gap-2.5">
             <span className="font-mono text-base sm:text-lg font-extrabold tabular-nums text-[var(--fx-ink)]">
@@ -411,10 +525,7 @@ function TicketDetailInner({ ticketId }: { ticketId: string }) {
           {ticket.status !== 'Completed' && (
             <button
               type="button"
-              onClick={() => {
-                setActionError(null);
-                setCorrecting((prev) => !prev);
-              }}
+              onClick={onToggleCorrecting}
               className="fx-focus inline-flex items-center gap-2 rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-cream-card)] px-4 py-2.5 text-sm font-bold text-[var(--fx-ink)] whitespace-nowrap hover:bg-[var(--fx-lilac)]"
             >
               <Pencil className="h-4 w-4" aria-hidden="true" />
@@ -426,13 +537,13 @@ function TicketDetailInner({ ticketId }: { ticketId: string }) {
             <button
               type="button"
               disabled={actionBusy !== null}
-              onClick={() => void handleConfirmViewedRevision()}
+              onClick={() => onConfirm()}
               className="fx-focus inline-flex items-center gap-2 rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-ink)] px-5 py-2.5 text-sm font-bold text-[var(--fx-cream)] whitespace-nowrap transition-all hover:-translate-y-0.5 hover:shadow-[3px_3px_0_0_var(--fx-gold)] disabled:opacity-55"
             >
               {actionBusy === 'confirm' ? (
                 <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
               ) : (
-                <Check className="h-4 w-4 text-[var(--fx-gold)]" strokeWidth={2.5} aria-hidden="true" />
+                <TailorShears className="h-4 w-11 text-[var(--fx-gold)]" />
               )}
               <span>Confirm Revision #{viewedRevisionNumber}</span>
             </button>
@@ -442,7 +553,7 @@ function TicketDetailInner({ ticketId }: { ticketId: string }) {
             <button
               type="button"
               disabled={actionBusy !== null}
-              onClick={() => void handleMarkCompleted()}
+              onClick={() => onMarkCompleted()}
               className="fx-focus inline-flex items-center gap-2 rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-[#DDF4DF] px-4 py-2.5 text-sm font-bold text-[#173A1D] whitespace-nowrap disabled:opacity-55"
             >
               {actionBusy === 'complete' ? (
@@ -492,7 +603,7 @@ function TicketDetailInner({ ticketId }: { ticketId: string }) {
       {previousRevision && currentRevision && (
         <section
           aria-labelledby="comparison-heading"
-          className="rounded-[14px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-cream-card)] overflow-hidden fx-editorial-shadow-sm"
+          className="relative rounded-[14px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-cream-card)] overflow-hidden fx-editorial-shadow-sm"
         >
           <div className="flex flex-wrap items-center justify-between gap-2 border-b-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-lilac)] px-5 py-3">
             <h2 id="comparison-heading" className="text-sm font-extrabold text-[var(--fx-ink)]">
@@ -503,8 +614,11 @@ function TicketDetailInner({ ticketId }: { ticketId: string }) {
             </span>
           </div>
 
-          <div className="grid grid-cols-1 divide-y divide-[var(--fx-ink-line)] md:grid-cols-2 md:divide-x md:divide-y-0">
-            <div className="p-5 bg-[var(--fx-cream)]/60">
+          <div className="relative grid grid-cols-1 gap-4 p-4 sm:p-5 md:grid-cols-2 md:gap-10">
+            <span aria-hidden="true" className="pointer-events-none absolute left-1/2 top-1/2 z-10 hidden h-10 w-10 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-cream)] text-[var(--fx-silk)] md:flex">
+              <ArrowRight className="h-5 w-5" strokeWidth={2.5} />
+            </span>
+            <div className={`relative rounded-[10px] border-[1.5px] border-dashed border-[var(--fx-ink)]/40 p-5 opacity-80 [clip-path:polygon(0_0,96%_0,100%_8%,100%_100%,4%_100%,0_92%)] ${FADED_SWATCH}`}>
               <div className="flex items-center justify-between gap-2">
                 <p className="text-xs font-bold text-[var(--fx-ink-muted)]">
                   Previous · Rev #{previousRevision.revisionNumber}
@@ -517,7 +631,7 @@ function TicketDetailInner({ ticketId }: { ticketId: string }) {
                   {previousRevision.status}
                 </span>
               </div>
-              <p className="mt-2.5 text-[15px] font-semibold leading-relaxed text-[var(--fx-ink-muted)] line-through decoration-[var(--fx-ink)]/45">
+              <p className="mt-2.5 text-[15px] font-semibold leading-relaxed text-[var(--fx-ink-muted)] line-through decoration-dashed decoration-2 decoration-[var(--fx-silk)]">
                 {previousRevision.instructionSummary}
               </p>
               <p className="mt-2 text-xs tabular-nums text-[var(--fx-ink-muted)]">
@@ -525,8 +639,9 @@ function TicketDetailInner({ ticketId }: { ticketId: string }) {
               </p>
             </div>
 
-            <div className="p-5">
-              <div className="flex items-center justify-between gap-2">
+            <div className={`relative rounded-[10px] border-[1.5px] border-[var(--fx-ink)] p-5 shadow-[3px_3px_0_0_var(--fx-ink)] ${SILK_SWATCH}`}>
+              <span aria-hidden="true" className="pointer-events-none absolute inset-1.5 rounded-[7px] border border-dashed border-[var(--fx-gold)]" />
+              <div className="relative flex items-center justify-between gap-2">
                 <p className="text-xs font-bold text-[var(--fx-ink)]">
                   Current · Rev #{currentRevision.revisionNumber}
                 </p>
@@ -558,7 +673,7 @@ function TicketDetailInner({ ticketId }: { ticketId: string }) {
                     <span className="font-bold text-[var(--fx-ink)]">{change.label}:</span>
                     <del className="text-[var(--fx-ink-muted)]">{change.before}</del>
                     <span aria-hidden="true" className="text-[var(--fx-ink-muted)]">→</span>
-                    <ins className="no-underline rounded-[4px] border border-[var(--fx-ink)] bg-[var(--fx-gold)]/75 px-1.5 py-0.5 text-xs font-extrabold text-[var(--fx-ink)]">
+                    <ins className="no-underline inline-block -rotate-2 rounded-full border-[1.5px] border-dashed border-[var(--fx-ink)] bg-[var(--fx-gold)]/75 px-2.5 py-0.5 text-xs font-extrabold text-[var(--fx-ink)]">
                       {change.after}
                     </ins>
                   </li>
@@ -584,7 +699,7 @@ function TicketDetailInner({ ticketId }: { ticketId: string }) {
             </p>
           </div>
 
-          <form onSubmit={handleSaveCorrection} className="mt-5 space-y-5">
+          <form onSubmit={onSaveCorrection} className="mt-5 space-y-5">
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div>
                 <label htmlFor="corr-garment" className="block text-xs font-bold text-[var(--fx-ink)]">
@@ -595,8 +710,8 @@ function TicketDetailInner({ ticketId }: { ticketId: string }) {
                   type="text"
                   required
                   maxLength={100}
-                  value={editGarment}
-                  onChange={(e) => setEditGarment(e.target.value)}
+                  value={form.garment}
+                  onChange={(e) => onFormChange({ garment: e.target.value })}
                   className="fx-focus mt-1 w-full rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-white px-3.5 py-2 text-sm font-medium text-[var(--fx-ink)]"
                 />
               </div>
@@ -610,8 +725,8 @@ function TicketDetailInner({ ticketId }: { ticketId: string }) {
                   type="text"
                   required
                   maxLength={200}
-                  value={editAlteration}
-                  onChange={(e) => setEditAlteration(e.target.value)}
+                  value={form.alteration}
+                  onChange={(e) => onFormChange({ alteration: e.target.value })}
                   className="fx-focus mt-1 w-full rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-white px-3.5 py-2 text-sm font-medium text-[var(--fx-ink)]"
                 />
               </div>
@@ -627,8 +742,8 @@ function TicketDetailInner({ ticketId }: { ticketId: string }) {
                   type="text"
                   required
                   maxLength={60}
-                  value={editAmount}
-                  onChange={(e) => setEditAmount(e.target.value)}
+                  value={form.amount}
+                  onChange={(e) => onFormChange({ amount: e.target.value })}
                   className="fx-focus mt-1 w-full rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-white px-3.5 py-2 text-sm font-medium text-[var(--fx-ink)]"
                 />
               </div>
@@ -641,8 +756,8 @@ function TicketDetailInner({ ticketId }: { ticketId: string }) {
                   id="corr-unit"
                   type="text"
                   maxLength={32}
-                  value={editUnit}
-                  onChange={(e) => setEditUnit(e.target.value)}
+                  value={form.unit}
+                  onChange={(e) => onFormChange({ unit: e.target.value })}
                   className="fx-focus mt-1 w-full rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-white px-3.5 py-2 text-sm font-medium text-[var(--fx-ink)]"
                 />
               </div>
@@ -654,8 +769,8 @@ function TicketDetailInner({ ticketId }: { ticketId: string }) {
                 <input
                   id="corr-pickup"
                   type="datetime-local"
-                  value={editPickup}
-                  onChange={(e) => setEditPickup(e.target.value)}
+                  value={form.pickup}
+                  onChange={(e) => onFormChange({ pickup: e.target.value })}
                   className="fx-focus mt-1 w-full rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-white px-3.5 py-2 text-sm font-medium text-[var(--fx-ink)]"
                 />
               </div>
@@ -671,8 +786,8 @@ function TicketDetailInner({ ticketId }: { ticketId: string }) {
                   type="text"
                   required
                   maxLength={140}
-                  value={editMethod}
-                  onChange={(e) => setEditMethod(e.target.value)}
+                  value={form.method}
+                  onChange={(e) => onFormChange({ method: e.target.value })}
                   className="fx-focus mt-1 w-full rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-white px-3.5 py-2 text-sm font-medium text-[var(--fx-ink)]"
                 />
               </div>
@@ -685,8 +800,8 @@ function TicketDetailInner({ ticketId }: { ticketId: string }) {
                   id="corr-notes"
                   type="text"
                   maxLength={300}
-                  value={editNotes}
-                  onChange={(e) => setEditNotes(e.target.value)}
+                  value={form.notes}
+                  onChange={(e) => onFormChange({ notes: e.target.value })}
                   className="fx-focus mt-1 w-full rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-white px-3.5 py-2 text-sm font-medium text-[var(--fx-ink)]"
                 />
               </div>
@@ -695,7 +810,7 @@ function TicketDetailInner({ ticketId }: { ticketId: string }) {
             <div className="flex flex-wrap items-center justify-end gap-2.5 pt-2">
               <button
                 type="button"
-                onClick={() => setCorrecting(false)}
+                onClick={onCancelCorrecting}
                 className="fx-focus rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-transparent px-4 py-2 text-sm font-semibold text-[var(--fx-ink)]"
               >
                 Cancel
@@ -720,7 +835,7 @@ function TicketDetailInner({ ticketId }: { ticketId: string }) {
         aria-labelledby="current-details-heading"
         className="rounded-[14px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-cream-card)] overflow-hidden fx-editorial-shadow-xs"
       >
-        <div className="h-1.5 w-full border-b border-[var(--fx-ink)] bg-[var(--fx-gold)]" aria-hidden="true" />
+        <TapeMeasure className="border-b border-[var(--fx-ink)]" />
         <div className="p-5 sm:p-7 space-y-5">
           <div className="flex flex-wrap items-baseline justify-between gap-2">
             <h2 id="current-details-heading" className="text-base font-extrabold text-[var(--fx-ink)]">
@@ -804,12 +919,29 @@ function TicketDetailInner({ ticketId }: { ticketId: string }) {
           </h2>
         </div>
 
-        <ol className="space-y-3">
-          {revisions.map((rev) => (
-            <li
+        <ol className="relative space-y-3 pl-9">
+          <motion.span
+            aria-hidden="true"
+            initial={reduce ? false : { scaleY: 0 }}
+            whileInView={{ scaleY: 1 }}
+            viewport={{ once: true, amount: 0.2 }}
+            transition={{ duration: 1.2, ease: 'easeOut' }}
+            style={{ originY: 0 }}
+            className="pointer-events-none absolute bottom-6 left-[13px] top-6 w-0 border-l-[2.5px] border-dashed border-[var(--fx-silk)]"
+          />
+          {revisions.map((rev, idx) => (
+            <motion.li
               key={rev.revisionId}
-              className="rounded-[12px] border-[1.5px] border-[var(--fx-ink)]/80 bg-[var(--fx-cream-card)] p-4 sm:p-5"
+              initial={reduce ? false : { opacity: 0, x: -12 }}
+              whileInView={{ opacity: 1, x: 0 }}
+              viewport={{ once: true, amount: 0.4 }}
+              transition={{ duration: 0.4, delay: idx * 0.12 }}
+              className="relative rounded-[12px] border-[1.5px] border-[var(--fx-ink)]/80 bg-[var(--fx-cream-card)] p-4 sm:p-5"
             >
+              <span
+                aria-hidden="true"
+                className={`absolute -left-[31px] top-5 h-4 w-4 rounded-full border-[1.5px] border-[var(--fx-ink)] ${idx === 0 ? 'bg-[var(--fx-silk)]' : 'bg-[var(--fx-cream)]'}`}
+              />
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2.5">
                   <span className="font-mono text-xs font-extrabold tabular-nums text-[var(--fx-ink)]">
@@ -837,7 +969,7 @@ function TicketDetailInner({ ticketId }: { ticketId: string }) {
                   Previously confirmed at {formatShopTimestamp(rev.confirmedAt, shop.timezone)}
                 </p>
               )}
-            </li>
+            </motion.li>
           ))}
         </ol>
       </section>

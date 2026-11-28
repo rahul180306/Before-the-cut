@@ -1,4 +1,4 @@
-'use client';
+"use client";
 
 import React, {
   createContext,
@@ -27,13 +27,13 @@ import {
   updateShopProfile,
   type StorageMode,
 } from '@/lib/ticket-store';
+import type { ShopProfile, SupportedLanguage } from '@/lib/types';
 import {
   clearGuestSessionFlag,
   GUEST_DEMO_SHOP_ID,
   isGuestSessionFlagSet,
   setGuestSessionFlag,
 } from '@/lib/guest-session';
-import type { ShopProfile, SupportedLanguage } from '@/lib/types';
 
 export interface ShopSetupError {
   code: string;
@@ -338,13 +338,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     clearGuestSessionFlag();
     activeUidRef.current = null;
     setFirebaseUser(null);
-    setFirebaseShop(null);
     setGuestSession(false);
     setGuestShop(null);
     setGuestExitRedirect(false);
+    setFirebaseShop(null);
     setShopSetupError(null);
     setAuthError(null);
-    setFirebaseStatus('signed-out');
+        setFirebaseStatus('signed-out');
   }, []);
 
   const isGuest = !firebaseUser && firebaseStatus !== 'signed-in' && guestSession;

@@ -1,16 +1,15 @@
-'use client';
+"use client";
 
 import React, { useEffect } from 'react';
-import Image from 'next/image';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { AlertTriangle, Loader2, LogOut, RotateCcw } from 'lucide-react';
-import beforeTheCutLogo from '@/Before the Cut logo lockup.png';
+const beforeTheCutLogo = '/before-the-cut-logo.png';
 import { resolveRouteAccess } from '@/lib/route-guards';
-import { AuthLoadingScreen } from './AuthLoadingScreen';
-import { useAuth } from './AuthProvider';
-import { FirestoreErrorBoundary } from './FirestoreErrorBoundary';
-import { WorkspaceHeader } from './WorkspaceHeader';
+import { AuthLoadingScreen } from '@/components/AuthLoadingScreen';
+import { useAuth } from '@/components/AuthProvider';
+import { FirestoreErrorBoundary } from '@/components/FirestoreErrorBoundary';
+import { WorkspaceHeader } from '@/components/WorkspaceHeader';
 
 export function ProtectedWorkspaceShell({
   children,
@@ -42,7 +41,7 @@ export function ProtectedWorkspaceShell({
 
   useEffect(() => {
     if (redirectTarget) {
-      router.replace(redirectTarget);
+      void router.replace(redirectTarget);
     }
   }, [redirectTarget, router]);
 
@@ -71,13 +70,7 @@ export function ProtectedWorkspaceShell({
               aria-label="Before the Cut — Dashboard"
               className="fx-focus inline-flex items-center py-1 transition-opacity hover:opacity-85"
             >
-              <Image
-                src={beforeTheCutLogo}
-                alt="Before the Cut"
-                priority
-                referrerPolicy="no-referrer"
-                className="h-9 sm:h-10 w-auto object-contain"
-              />
+              <img src={beforeTheCutLogo} alt="Before the Cut" referrerPolicy="no-referrer" className="h-9 sm:h-10 w-auto object-contain" />
             </Link>
 
             <button

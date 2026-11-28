@@ -110,26 +110,33 @@ export function isExtractedVoiceDraft(value: unknown): value is ExtractedVoiceDr
     return false;
   }
   const obj = value as Record<string, unknown>;
-  if (typeof obj.error === 'string' && obj.error.trim().length > 0) {
-    return false;
-  }
-  if (typeof obj.originalTranscript !== 'string' || typeof obj.translatedText !== 'string') {
-    return false;
-  }
-  if (!obj.fields || typeof obj.fields !== 'object' || Array.isArray(obj.fields)) {
+  if (typeof obj['error'] === 'string' && obj['error'].trim().length > 0) {
     return false;
   }
   if (
-    !Array.isArray(obj.missingFields) ||
-    !Array.isArray(obj.ambiguities) ||
-    !Array.isArray(obj.contradictions)
+    typeof obj['originalTranscript'] !== 'string' ||
+    typeof obj['translatedText'] !== 'string'
   ) {
     return false;
   }
   if (
-    !obj.optionalCustomerMention ||
-    typeof obj.optionalCustomerMention !== 'object' ||
-    Array.isArray(obj.optionalCustomerMention)
+    !obj['fields'] ||
+    typeof obj['fields'] !== 'object' ||
+    Array.isArray(obj['fields'])
+  ) {
+    return false;
+  }
+  if (
+    !Array.isArray(obj['missingFields']) ||
+    !Array.isArray(obj['ambiguities']) ||
+    !Array.isArray(obj['contradictions'])
+  ) {
+    return false;
+  }
+  if (
+    !obj['optionalCustomerMention'] ||
+    typeof obj['optionalCustomerMention'] !== 'object' ||
+    Array.isArray(obj['optionalCustomerMention'])
   ) {
     return false;
   }
@@ -143,7 +150,7 @@ function clamp(value: unknown, maxLength: number): string {
 
 export function normalizeAudioMime(mime: string | null | undefined): string {
   if (!mime || typeof mime !== 'string') return '';
-  return mime.split(';')[0].trim().toLowerCase();
+  return (mime.split(';')[0] ?? '').trim().toLowerCase();
 }
 
 export function isSupportedAudioMime(mime: string | null | undefined): boolean {
@@ -466,7 +473,8 @@ function preserveExactFraction(measurement: string, combinedSource: string): str
     const matchParts = rawUnicode.match(/^(\d*)([¼½¾⅓⅔⅛⅜⅝⅞])$/);
     if (matchParts) {
       const whole = matchParts[1] ? Number(matchParts[1]) : 0;
-      const expected = whole + (unicodeNumericMap[matchParts[2]] ?? 0);
+      const symbol = matchParts[2] ?? '';
+      const expected = whole + (unicodeNumericMap[symbol] ?? 0);
       const parsedClean = Number(cleanMeasurement.replace(/\s+/g, ''));
       if (Number.isFinite(parsedClean) && Math.abs(parsedClean - expected) < 0.06) {
         return rawUnicode;
@@ -541,16 +549,16 @@ export function normalizeExtractedDraft(
   const translatedText = clamp(params.translatedText || originalTranscript, MAX_TRANSCRIPT_CHARS);
   const combinedSource = `${originalTranscript}\n${translatedText}`;
 
-  const garment = clamp(data.garment, 100);
-  const alteration = clamp(data.alteration, 200);
-  const measurement = preserveExactFraction(clamp(data.measurement, 60), combinedSource);
-  const unit = normalizeUnitValue(clamp(data.unit, 32));
-  let method = clamp(data.method, 140);
-  let notes = clamp(data.notes, 300);
+  const garment = clamp(data['garment'], 100);
+  const alteration = clamp(data['alteration'], 200);
+  const measurement = preserveExactFraction(clamp(data['measurement'], 60), combinedSource);
+  const unit = normalizeUnitValue(clamp(data['unit'], 32));
+  let method = clamp(data['method'], 140);
+  let notes = clamp(data['notes'], 300);
 
-  const preservedPhrases = uniqueStringList(data.preservedPhrases, 10, 60);
-  const ambiguities = uniqueStringList(data.ambiguities, 8, 180);
-  const contradictions = uniqueStringList(data.contradictions, 8, 180);
+  const preservedPhrases = uniqueStringList(data['preservedPhrases'], 10, 60);
+  const ambiguities = uniqueStringList(data['ambiguities'], 8, 180);
+  const contradictions = uniqueStringList(data['contradictions'], 8, 180);
 
   const addPreservedPhrase = (phrase: string) => {
     const clean = clamp(phrase, 60);
@@ -609,10 +617,10 @@ export function normalizeExtractedDraft(
   }
 
   // Safety rule 2: Pickup deadline handling — never guess relative dates/times
-  const rawPickupIso = clamp(data.pickupDeadlineIso ?? data.pickupDeadline, 64);
-  const rawPickupQuote = clamp(data.pickupReviewQuote, 80);
+  const rawPickupIso = clamp(data['pickupDeadlineIso'] ?? data['pickupDeadline'], 64);
+  const rawPickupQuote = clamp(data['pickupReviewQuote'], 80);
   const detectedRelativeQuote = extractRelativePickupQuote(combinedSource);
-  const rawNeedsReview = data.pickupNeedsReview === true;
+  const rawNeedsReview = data['pickupNeedsReview'] === true;
 
   let pickupDeadline = '';
   let pickupNeedsReview = false;
@@ -639,9 +647,9 @@ export function normalizeExtractedDraft(
 
   // Optional spoken customer details — only surfaced as optional suggestions, never required
   const optionalCustomerMention: OptionalCustomerMention = {
-    name: clamp(data.optionalCustomerName, 60),
-    orderReference: clamp(data.optionalOrderReference, 60),
-    phone: clamp(data.optionalPhone, 30),
+    name: clamp(data['optionalCustomerName'], 60),
+    orderReference: clamp(data['optionalOrderReference'], 60),
+    phone: clamp(data['optionalPhone'], 30),
   };
 
   const fields: AlterationFields = {
@@ -1319,6 +1327,7 @@ export function detectCriticalConflicts(params: {
     let matchedQuote = '';
     for (let i = turns.length - 1; i >= 0; i -= 1) {
       const t = turns[i];
+      if (!t) continue;
       const text = (t.translatedText || t.originalText).trim();
       if (
         text.toLowerCase().includes(mc.extractedValue.toLowerCase()) ||

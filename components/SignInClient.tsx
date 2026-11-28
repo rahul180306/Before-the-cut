@@ -1,7 +1,6 @@
-'use client';
+"use client";
 
 import React, { Suspense, useEffect, useState } from 'react';
-import Image from 'next/image';
 import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import {
@@ -14,12 +13,13 @@ import {
   ShieldCheck,
   Smartphone,
 } from 'lucide-react';
-import beforeTheCutLogo from '@/Before the Cut logo lockup.png';
+const beforeTheCutLogo = '/before-the-cut-logo.png';
 import { resolveRouteAccess, safeWorkspaceNextPath } from '@/lib/route-guards';
-import { AuthLoadingScreen } from './AuthLoadingScreen';
-import { useAuth } from './AuthProvider';
-import { TailorShears } from './signin/TailorShears';
-import { CutLineFrame, SignInDecor, TapeStrip, TicketPreview, VoiceBubble } from './signin/SignInExtras';
+import { AuthLoadingScreen } from '@/components/AuthLoadingScreen';
+import { useAuth } from '@/components/AuthProvider';
+import { TailorShears } from '@/components/signin/TailorShears';
+import { GoogleMark } from '@/components/signin/GoogleMark';
+import { CutLineFrame, SignInDecor, TapeStrip, TicketPreview, VoiceBubble } from '@/components/signin/SignInExtras';
 
 function SignInInner() {
   const {
@@ -48,7 +48,7 @@ function SignInInner() {
 
   useEffect(() => {
     if (redirectTarget) {
-      router.replace(redirectTarget);
+      void router.replace(redirectTarget);
     }
   }, [redirectTarget, router]);
 
@@ -62,7 +62,7 @@ function SignInInner() {
     setEnteringGuest(true);
     const entered = await enterGuestMode();
     if (entered) {
-      router.replace(nextPath);
+      await router.replace(nextPath);
     } else {
       setEnteringGuest(false);
     }
@@ -90,13 +90,7 @@ function SignInInner() {
             href="/"
             className="fx-focus inline-flex items-center py-1 transition-opacity hover:opacity-85"
           >
-            <Image
-              src={beforeTheCutLogo}
-              alt="Before the Cut"
-              priority
-              referrerPolicy="no-referrer"
-              className="h-9 sm:h-11 w-auto object-contain"
-            />
+            <img src={beforeTheCutLogo} alt="Before the Cut" referrerPolicy="no-referrer" className="h-9 sm:h-11 w-auto object-contain" />
           </Link>
 
           <Link
@@ -211,12 +205,13 @@ function SignInInner() {
                       type="button"
                       disabled={!firebaseAvailable || signingIn || enteringGuest || status === 'loading' || isSignedInNeedsSetup}
                       onClick={handleGoogleSignIn}
-                      className="fx-focus flex w-full items-center justify-center gap-2.5 rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-ink)] px-5 py-3.5 text-[15px] font-bold text-[var(--fx-cream)] transition-all hover:-translate-y-0.5 hover:bg-[#2A2724] hover:shadow-[3px_3px_0_0_var(--fx-gold)] disabled:opacity-55"
+                      className="fx-focus relative flex w-full items-center justify-center gap-2.5 rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-ink)] px-5 py-3.5 text-[15px] font-bold text-[var(--fx-cream)] transition-all hover:-translate-y-0.5 hover:bg-[#2A2724] hover:shadow-[3px_3px_0_0_var(--fx-gold)] disabled:opacity-55"
                     >
+                      <GoogleMark className="absolute left-3.5 top-1/2 h-[23px] w-[23px] -translate-y-1/2" />
                       {signingIn || status === 'loading' || isSignedInNeedsSetup ? (
                         <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
                       ) : (
-                        <TailorShears className="h-6 w-[4.5rem] text-[var(--fx-gold)]" />
+                        <TailorShears className="h-6 w-[4.25rem] text-[var(--fx-gold)]" />
                       )}
                       <span>
                         {signingIn || isSignedInNeedsSetup

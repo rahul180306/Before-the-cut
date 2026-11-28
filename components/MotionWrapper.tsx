@@ -1,4 +1,5 @@
-'use client';
+"use client";
+
 
 import { MotionConfig, motion } from 'motion/react';
 import type { ReactNode } from 'react';

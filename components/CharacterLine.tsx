@@ -1,19 +1,18 @@
-'use client';
+"use client";
 
 import { useState } from 'react';
-import Image from 'next/image';
-const t1 = { url: '/assets/characters/t1.png' };
-const t2 = { url: '/assets/characters/t2.png' };
-const t3 = { url: '/assets/characters/t3.png' };
-const t4 = { url: '/assets/characters/t4.png' };
-const t5 = { url: '/assets/characters/t5.png' };
-const t6 = { url: '/assets/characters/t6.png' };
-const t7 = { url: '/assets/characters/t7.png' };
-const t8 = { url: '/assets/characters/t8.png' };
-const t9 = { url: '/assets/characters/t9.png' };
-const t10 = { url: '/assets/characters/t10.png' };
-const t11 = { url: '/assets/characters/t11.png' };
-const t12 = { url: '/assets/characters/t12.png' };
+import t1 from '@/assets/characters/t1.png.asset.json';
+import t2 from '@/assets/characters/t2.png.asset.json';
+import t3 from '@/assets/characters/t3.png.asset.json';
+import t4 from '@/assets/characters/t4.png.asset.json';
+import t5 from '@/assets/characters/t5.png.asset.json';
+import t6 from '@/assets/characters/t6.png.asset.json';
+import t7 from '@/assets/characters/t7.png.asset.json';
+import t8 from '@/assets/characters/t8.png.asset.json';
+import t9 from '@/assets/characters/t9.png.asset.json';
+import t10 from '@/assets/characters/t10.png.asset.json';
+import t11 from '@/assets/characters/t11.png.asset.json';
+import t12 from '@/assets/characters/t12.png.asset.json';
 
 // Each figure is trimmed to its own outline, so its width-to-height ratio is
 // what decides how much of the line it takes up. Growing each slot by that
@@ -39,11 +38,7 @@ export function CharacterLine() {
   const [active, setActive] = useState<number | null>(null);
 
   return (
-    <div
-      role="group"
-      aria-label="Illustrated tailors and customers"
-      className="absolute inset-x-0 bottom-0 z-10 flex justify-start overflow-x-auto overflow-y-hidden overscroll-x-contain pt-10 [scrollbar-width:thin] min-[860px]:justify-center"
-    >
+    <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 flex justify-center overflow-hidden pt-10">
       <div
         className="pointer-events-auto flex w-full min-w-[860px] flex-none items-stretch"
         style={{ aspectRatio: String(TOTAL_RATIO) }}
@@ -58,15 +53,12 @@ export function CharacterLine() {
               aria-pressed={on}
               onClick={() => setActive(on ? null : i)}
               style={{ flexGrow: c.w / c.h, flexBasis: 0 }}
-              className={`fx-focus relative min-w-0 origin-bottom transition-transform duration-300 ease-out motion-reduce:transition-none [-webkit-tap-highlight-color:transparent] hover:z-10 hover:-translate-y-3 hover:scale-110 ${on ? 'z-10 -translate-y-3 scale-110' : ''}`}
+              className={`fx-focus relative min-w-0 origin-bottom transition-transform duration-300 ease-out [-webkit-tap-highlight-color:transparent] hover:z-10 hover:-translate-y-3 hover:scale-110 ${on ? 'z-10 -translate-y-3 scale-110' : ''}`}
             >
-              <Image
+              <img
                 src={c.src.url}
                 alt=""
-                width={c.w}
-                height={c.h}
-                sizes="(max-width: 860px) 84px, 10vw"
-                referrerPolicy="no-referrer"
+                loading="lazy"
                 className="block h-full w-full object-cover object-bottom pointer-events-none"
               />
             </button>
