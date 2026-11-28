@@ -1,31 +1,52 @@
 'use client';
 
-import React, { useCallback, useMemo, useRef, useState } from 'react';
-import Link from 'next/link';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
-import { ArrowLeft, Check, Clock, Loader2, Save, X } from 'lucide-react';
+import { MotionConfig } from 'motion/react';
+import { ArrowLeft, Keyboard, Mic } from 'lucide-react';
 import { useAuth } from './AuthProvider';
 import { ProtectedWorkspaceShell } from './ProtectedWorkspaceShell';
-import { VoiceIntakePanel } from './VoiceIntakePanel';
+import {
+  VoiceCaptureStage,
+  type DraftSyncStatus,
+  type VoiceRecordingState,
+} from './new-ticket/VoiceCaptureStage';
+import { ManualEntryStage } from './new-ticket/ManualEntryStage';
+import { TicketReviewStage } from './new-ticket/TicketReviewStage';
 import { createTicketWithRevision } from '@/lib/ticket-store';
+import { createGuestDemoSampleDraft } from '@/lib/guest-session';
 import {
   buildInstructionSummary,
-  formatShopTimestamp,
   sanitizeAlterationFields,
 } from '@/lib/types';
 import {
   applyUnitToDraft,
+  buildCombinedTurnsTranscript,
+  buildTurnsForPersistence,
+  createTurnSnapshotFromDraft,
+  detectCriticalConflicts,
+  fileExtensionForAudioMime,
   isExtractedVoiceDraft,
   isValidSttLanguageCode,
   mapBcp47ToFirestoreLanguage,
-  mergeExtractionIntoDraft,
+  MAX_RECORDING_SECONDS,
+  PREFERRED_RECORDER_MIME_TYPES,
+  recalculateDraftFromExtraction,
+  validateAudioUpload,
+  validateTranscriptInput,
+  type CriticalConflict,
+  type CriticalConflictOption,
+  type DraftConversationTurn,
+  type DraftTurnSpeaker,
   type ExtractedVoiceDraft,
   type FieldConflict,
+  type FormDraftState,
   type MergeFieldKey,
   type SarvamSttLanguageCode,
 } from '@/lib/voice-intake';
 
-const UNIT_OPTIONS = ['inch', 'cm', 'mm', 'fingers', 'custom'] as const;
+type WorkspaceView = 'voice' | 'manual' | 'review';
+type PendingRecordingSwitch = 'manual' | 'dashboard' | null;
 
 function createIdempotentTicketId(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -34,18 +55,74 @@ function createIdempotentTicketId(): string {
   return `tkt-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
+function createTurnId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `turn-${crypto.randomUUID().slice(0, 10)}`;
+  }
+  return `turn-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+}
+
+function pickSupportedRecorderMime(): string | null {
+  if (typeof window === 'undefined' || typeof MediaRecorder === 'undefined') {
+    return null;
+  }
+  if (typeof MediaRecorder.isTypeSupported !== 'function') {
+    return 'audio/webm';
+  }
+  for (const candidate of PREFERRED_RECORDER_MIME_TYPES) {
+    if (MediaRecorder.isTypeSupported(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+function mapMediaErrorMessage(err: unknown): { message: string; unavailable: boolean } {
+  const name = err instanceof Error ? err.name : '';
+  if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+    return {
+      unavailable: true,
+      message:
+        'Microphone access was blocked in this browser. Allow microphone permission in site settings, or use Type instead or Paste / dictate right away.',
+    };
+  }
+  if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+    return {
+      unavailable: true,
+      message:
+        'No microphone was detected on this device. You can switch to Type instead or paste/dictate wording.',
+    };
+  }
+  if (name === 'NotReadableError' || name === 'TrackStartError') {
+    return {
+      unavailable: true,
+      message:
+        'Your microphone is currently in use by another app. Close the other app and try again, or use Type instead.',
+    };
+  }
+  return {
+    unavailable: true,
+    message:
+      'In-browser voice recording is unavailable in this browser context. You can use Type instead or paste/dictate wording.',
+  };
+}
+
 function NewTicketInner() {
-  const { shop, firebaseUser } = useAuth();
+  const { shop, firebaseUser, storageMode, isGuest } = useAuth();
   const router = useRouter();
 
-  // Stable idempotency key for this form instance: prevents duplicate tickets on retry or double-tap
+  // Stable idempotency key for this ticket workspace instance
   const clientTicketIdRef = useRef<string>(createIdempotentTicketId());
-  const [capturedAt, setCapturedAt] = useState<string>(() => new Date().toISOString());
   const submittingLockRef = useRef<boolean>(false);
+  const mountedRef = useRef<boolean>(true);
 
-  // Track fields manually edited by the shop owner so extraction never unexpectedly overwrites them
-  const dirtyFieldsRef = useRef<Set<MergeFieldKey>>(new Set());
+  // Navigation & view state (Voice is the default and only screen visible on entry)
+  const [view, setView] = useState<WorkspaceView>('voice');
+  const [previousCaptureView, setPreviousCaptureView] = useState<'voice' | 'manual'>('voice');
+  const [pendingSwitch, setPendingSwitch] = useState<PendingRecordingSwitch>(null);
 
+  // Shared ticket draft fields
+  const [capturedAt, setCapturedAt] = useState<string>(() => new Date().toISOString());
   const [customerReference, setCustomerReference] = useState('');
   const [garment, setGarment] = useState('');
   const [alteration, setAlteration] = useState('');
@@ -57,20 +134,151 @@ function NewTicketInner() {
   const [notes, setNotes] = useState('');
   const [preservedPhrases, setPreservedPhrases] = useState<string[]>([]);
 
-  // Voice / dictated intake state (transient until the owner clicks Save)
-  const [transcript, setTranscript] = useState('');
-  const [spokenLanguageCode, setSpokenLanguageCode] = useState<SarvamSttLanguageCode>('unknown');
+  // Track manual edits & phrase removals separately from AI recalculation
+  const dirtyFieldsRef = useRef<Set<MergeFieldKey>>(new Set());
+  const manualPhrasesRef = useRef<Set<string>>(new Set());
+  const removedPhrasesRef = useRef<Set<string>>(new Set());
+
+  const draftRef = useRef<FormDraftState>({
+    customerReference: '',
+    garment: '',
+    alteration: '',
+    amount: '',
+    unit: 'inch',
+    customUnit: '',
+    method: '',
+    pickupDeadline: '',
+    notes: '',
+    preservedPhrases: [],
+  });
+
+  // Multi-turn voice conversation & sync state
+  const [speaker, setSpeaker] = useState<DraftTurnSpeaker>('customer');
+  const [spokenLanguageCode, setSpokenLanguageCode] =
+    useState<SarvamSttLanguageCode>('unknown');
+  const [turns, setTurns] = useState<DraftConversationTurn[]>([]);
+  const turnsRef = useRef<DraftConversationTurn[]>([]);
+
+  useEffect(() => {
+    draftRef.current = {
+      customerReference,
+      garment,
+      alteration,
+      amount,
+      unit,
+      customUnit,
+      method,
+      pickupDeadline,
+      notes,
+      preservedPhrases,
+    };
+  }, [
+    alteration,
+    amount,
+    customUnit,
+    customerReference,
+    garment,
+    method,
+    notes,
+    pickupDeadline,
+    preservedPhrases,
+    unit,
+  ]);
+
+  useEffect(() => {
+    turnsRef.current = turns;
+  }, [turns]);
+
   const [extracted, setExtracted] = useState<ExtractedVoiceDraft | null>(null);
-  const [conflicts, setConflicts] = useState<FieldConflict[]>([]);
+  const [manualConflicts, setManualConflicts] = useState<FieldConflict[]>([]);
+  const [resolvedConflictIds, setResolvedConflictIds] = useState<Set<string>>(
+    () => new Set()
+  );
+  const [draftSyncStatus, setDraftSyncStatus] = useState<DraftSyncStatus>('idle');
 
+  // Monotonic request IDs & AbortController to strictly ignore stale extraction results
+  const draftSyncRequestIdRef = useRef<number>(0);
+  const draftSyncAbortRef = useRef<AbortController | null>(null);
+  const turnRevisionMapRef = useRef<Map<string, number>>(new Map());
+
+  // Recording hardware state
+  const [recordingState, setRecordingState] = useState<VoiceRecordingState>('idle');
+  const [elapsedSeconds, setElapsedSeconds] = useState(0);
+  const [activeStream, setActiveStream] = useState<MediaStream | null>(null);
+  const [micUnavailableReason, setMicUnavailableReason] = useState<string | null>(null);
+  const [voiceError, setVoiceError] = useState<string | null>(null);
+  const [voiceNotice, setVoiceNotice] = useState<string | null>(null);
+
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const chunksRef = useRef<Blob[]>([]);
+  const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const cancelledRef = useRef<boolean>(false);
+  const recordedMimeRef = useRef<string>('audio/webm');
+  const recordingSpeakerRef = useRef<DraftTurnSpeaker>('customer');
+  const recordingLangRef = useRef<SarvamSttLanguageCode>('unknown');
+
+  // Save state
   const [submitting, setSubmitting] = useState<'awaiting' | 'confirm' | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
 
+  const ownerLanguage = shop?.defaultOwnerLanguage || 'en';
+  const timezone = shop?.timezone || 'Asia/Kolkata';
   const resolvedUnit = unit === 'custom' ? customUnit.trim() : unit;
 
-  const markDirty = useCallback((field: MergeFieldKey) => {
-    dirtyFieldsRef.current.add(field);
+  const releaseMicrophone = useCallback(() => {
+    if (timerRef.current) {
+      clearInterval(timerRef.current);
+      timerRef.current = null;
+    }
+    if (mediaStreamRef.current) {
+      for (const track of mediaStreamRef.current.getTracks()) {
+        try {
+          track.stop();
+        } catch {
+          // Ignore teardown errors
+        }
+      }
+      mediaStreamRef.current = null;
+    }
+    mediaRecorderRef.current = null;
+    setActiveStream(null);
   }, []);
+
+  // Check upfront if browser lacks MediaRecorder / getUserMedia support (after mount to avoid SSR hydration mismatch)
+  useEffect(() => {
+    const unsupported =
+      typeof navigator === 'undefined' ||
+      !navigator.mediaDevices ||
+      typeof navigator.mediaDevices.getUserMedia !== 'function' ||
+      typeof MediaRecorder === 'undefined' ||
+      !pickSupportedRecorderMime();
+    if (!unsupported) return;
+    const id = window.setTimeout(() => {
+      setMicUnavailableReason(
+        'This browser does not support in-browser audio recording. Use Type instead or Paste / dictate below.'
+      );
+    }, 0);
+    return () => window.clearTimeout(id);
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      cancelledRef.current = true;
+      draftSyncAbortRef.current?.abort();
+      const recorder = mediaRecorderRef.current;
+      if (recorder && recorder.state !== 'inactive') {
+        try {
+          recorder.stop();
+        } catch {
+          // Ignore teardown error
+        }
+      }
+      releaseMicrophone();
+    };
+  }, [releaseMicrophone]);
 
   const getAuthToken = useCallback(async (): Promise<string> => {
     if (!firebaseUser) {
@@ -79,120 +287,950 @@ function NewTicketInner() {
     return firebaseUser.getIdToken();
   }, [firebaseUser]);
 
-  const handleRecordingCaptured = useCallback(
-    (params: { capturedAt: string; transcript: string; detectedLanguageCode: string }) => {
-      setCapturedAt(params.capturedAt);
-      setTranscript(params.transcript);
-      if (isValidSttLanguageCode(params.detectedLanguageCode)) {
-        setSpokenLanguageCode(params.detectedLanguageCode);
+  const applyDraftState = useCallback((nextDraft: FormDraftState) => {
+    setGarment(nextDraft.garment);
+    setAlteration(nextDraft.alteration);
+    setAmount(nextDraft.amount);
+    setUnit(nextDraft.unit);
+    setCustomUnit(nextDraft.customUnit);
+    setMethod(nextDraft.method);
+    setPickupDeadline(nextDraft.pickupDeadline);
+    setNotes(nextDraft.notes);
+    setPreservedPhrases(nextDraft.preservedPhrases);
+  }, []);
+
+  const callExtractEndpoint = useCallback(
+    async (
+      textToExtract: string,
+      langCode: string,
+      captureIso: string,
+      signal?: AbortSignal
+    ): Promise<ExtractedVoiceDraft> => {
+      if (isGuest || storageMode === 'preview') {
+        throw new Error(
+          'Live AI extraction requires a signed-in shop account. Use Type instead in guest demo mode.'
+        );
       }
+      const validated = validateTranscriptInput(textToExtract);
+      if (!validated.ok) {
+        throw new Error(validated.error);
+      }
+      const token = await getAuthToken();
+      const response = await fetch('/api/voice/extract', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          transcript: validated.transcript,
+          spokenLanguageCode: langCode,
+          ownerLanguage,
+          timezone,
+          capturedAt: captureIso,
+        }),
+        signal,
+      });
+
+      const rawPayload = (await response.json().catch(() => null)) as
+        | Record<string, unknown>
+        | null;
+      const serverError =
+        rawPayload && typeof rawPayload.error === 'string' && rawPayload.error.trim()
+          ? rawPayload.error.trim()
+          : '';
+
+      if (!response.ok) {
+        throw new Error(
+          serverError ||
+            'Could not extract ticket details right now. Your transcript is preserved — you can review or edit manually.'
+        );
+      }
+
+      if (!isExtractedVoiceDraft(rawPayload)) {
+        throw new Error(
+          serverError ||
+            'Extraction returned an unexpected response. Your transcript is preserved — you can edit the fields manually.'
+        );
+      }
+
+      return rawPayload;
     },
-    []
+    [getAuthToken, isGuest, ownerLanguage, storageMode, timezone]
   );
 
-  const handleExtracted = useCallback(
-    (draft: ExtractedVoiceDraft) => {
-      if (!isExtractedVoiceDraft(draft)) {
+  /**
+   * Recalculates AI-suggested fields cleanly from the current full set of turns,
+   * preserving manual (`dirtyFieldsRef`) edits, clearing stale AI fields on delete,
+   * ignoring any older in-flight responses, and never silently truncating >2,000 chars.
+   */
+  const recalculateFromTurns = useCallback(
+    async (targetTurns: DraftConversationTurn[]) => {
+      draftSyncRequestIdRef.current += 1;
+      const requestId = draftSyncRequestIdRef.current;
+
+      draftSyncAbortRef.current?.abort();
+      draftSyncAbortRef.current = null;
+
+      if (isGuest || storageMode === 'preview') {
+        setDraftSyncStatus('idle');
         return;
       }
-      setExtracted(draft);
-      if (isValidSttLanguageCode(draft.spokenLanguageCode)) {
-        setSpokenLanguageCode(draft.spokenLanguageCode);
+
+      if (targetTurns.length === 0) {
+        setExtracted(null);
+        setManualConflicts([]);
+        setResolvedConflictIds(new Set());
+        setDraftSyncStatus('idle');
+        setVoiceError(null);
+        const cleared = recalculateDraftFromExtraction(
+          draftRef.current,
+          dirtyFieldsRef.current,
+          null,
+          {
+            timezone,
+            turns: [],
+            manualPreservedPhrases: manualPhrasesRef.current,
+            removedPreservedPhrases: removedPhrasesRef.current,
+          }
+        );
+        applyDraftState(cleared.nextDraft);
+        return;
       }
 
-      const merged = mergeExtractionIntoDraft(
-        {
-          customerReference,
-          garment,
-          alteration,
-          amount,
-          unit,
-          customUnit,
-          method,
-          pickupDeadline,
-          notes,
-          preservedPhrases,
-        },
-        dirtyFieldsRef.current,
-        draft,
-        shop?.timezone || 'Asia/Kolkata'
-      );
+      const combined = buildCombinedTurnsTranscript(targetTurns);
+      if (combined.exceedsLimit) {
+        setDraftSyncStatus('needs-manual-review');
+        setVoiceError(null);
+        setVoiceNotice(null);
+        return;
+      }
 
-      setGarment(merged.nextDraft.garment);
-      setAlteration(merged.nextDraft.alteration);
-      setAmount(merged.nextDraft.amount);
-      setUnit(merged.nextDraft.unit);
-      setCustomUnit(merged.nextDraft.customUnit);
-      setMethod(merged.nextDraft.method);
-      setPickupDeadline(merged.nextDraft.pickupDeadline);
-      setNotes(merged.nextDraft.notes);
-      setPreservedPhrases(merged.nextDraft.preservedPhrases);
-      setConflicts(merged.conflicts);
+      const controller = new AbortController();
+      draftSyncAbortRef.current = controller;
+      setDraftSyncStatus('checking');
+      setVoiceError(null);
+
+      const latestTurn = targetTurns[targetTurns.length - 1];
+      const langHint =
+        targetTurns.length === 1
+          ? latestTurn.spokenLanguageCode
+          : ownerLanguage === 'ta'
+            ? 'ta-IN'
+            : 'en-IN';
+
+      try {
+        const draft = await callExtractEndpoint(
+          combined.text,
+          langHint,
+          latestTurn.capturedAt,
+          controller.signal
+        );
+
+        if (!mountedRef.current || requestId !== draftSyncRequestIdRef.current) {
+          return;
+        }
+
+        setExtracted(draft);
+        const recalculated = recalculateDraftFromExtraction(
+          draftRef.current,
+          dirtyFieldsRef.current,
+          draft,
+          {
+            timezone,
+            turns: turnsRef.current,
+            manualPreservedPhrases: manualPhrasesRef.current,
+            removedPreservedPhrases: removedPhrasesRef.current,
+          }
+        );
+        applyDraftState(recalculated.nextDraft);
+        setManualConflicts(recalculated.manualConflicts);
+        setDraftSyncStatus('synced');
+        setVoiceNotice(null);
+      } catch (err) {
+        if (err instanceof Error && err.name === 'AbortError') {
+          return;
+        }
+        if (!mountedRef.current || requestId !== draftSyncRequestIdRef.current) {
+          return;
+        }
+        setDraftSyncStatus('error');
+        setVoiceError(
+          err instanceof Error
+            ? err.message
+            : 'Could not update ticket details from the latest turns. You can retry or edit manually.'
+        );
+      }
     },
-    [
-      alteration,
-      amount,
-      customUnit,
-      customerReference,
-      garment,
-      method,
-      notes,
-      pickupDeadline,
-      preservedPhrases,
-      shop?.timezone,
-      unit,
-    ]
+    [applyDraftState, callExtractEndpoint, isGuest, ownerLanguage, storageMode, timezone]
   );
 
-  const handleResolveConflict = useCallback(
-    (field: MergeFieldKey, useExtracted: boolean) => {
-      const target = conflicts.find((item) => item.field === field);
-      if (useExtracted && target) {
-        switch (field) {
-          case 'garment':
-            setGarment(target.extractedValue);
-            break;
-          case 'alteration':
-            setAlteration(target.extractedValue);
-            break;
-          case 'amount':
-            setAmount(target.extractedValue);
-            break;
-          case 'unit': {
-            const mapped = applyUnitToDraft(target.extractedValue);
-            setUnit(mapped.unit);
-            setCustomUnit(mapped.customUnit);
-            break;
+  /**
+   * Appends a new turn (from recording or Wispr Flow / paste), runs instant per-clip
+   * translation, and recalculates AI-suggested fields across all active turns.
+   */
+  const appendAndProcessTurn = useCallback(
+    async (params: {
+      speaker: DraftTurnSpeaker;
+      spokenLanguageCode: string;
+      originalText: string;
+      capturedAt: string;
+    }) => {
+      const trimmed = params.originalText.trim();
+      if (!trimmed) return;
+
+      const turnId = createTurnId();
+      const nextRev = 1;
+      turnRevisionMapRef.current.set(turnId, nextRev);
+
+      const newTurn: DraftConversationTurn = {
+        id: turnId,
+        speaker: params.speaker,
+        spokenLanguageCode: params.spokenLanguageCode || 'unknown',
+        originalText: trimmed,
+        translatedText: trimmed,
+        wasTranslated: false,
+        capturedAt: params.capturedAt,
+        translationPending: true,
+        translationError: null,
+        extractedSnapshot: null,
+      };
+
+      const nextTurns = [...turnsRef.current, newTurn];
+      turnsRef.current = nextTurns;
+      setTurns(nextTurns);
+      setCapturedAt(params.capturedAt);
+      setVoiceError(null);
+
+      // Guest demo mode never calls authenticated AI extraction endpoints
+      if (isGuest || storageMode === 'preview') {
+        const localTurns = nextTurns.map((t) =>
+          t.id === turnId ? { ...t, translationPending: false } : t
+        );
+        turnsRef.current = localTurns;
+        setTurns(localTurns);
+        setDraftSyncStatus('idle');
+        return;
+      }
+
+      // Single-turn fast path: one /api/voice/extract call provides instant translation + full draft
+      if (nextTurns.length === 1) {
+        draftSyncRequestIdRef.current += 1;
+        const requestId = draftSyncRequestIdRef.current;
+        draftSyncAbortRef.current?.abort();
+        const controller = new AbortController();
+        draftSyncAbortRef.current = controller;
+        setDraftSyncStatus('checking');
+
+        try {
+          const clipDraft = await callExtractEndpoint(
+            trimmed,
+            params.spokenLanguageCode || 'unknown',
+            params.capturedAt,
+            controller.signal
+          );
+
+          if (!mountedRef.current) return;
+          const stillSameTurn =
+            turnRevisionMapRef.current.get(turnId) === nextRev &&
+            turnsRef.current.some((t) => t.id === turnId);
+
+          if (stillSameTurn) {
+            const snapshot = createTurnSnapshotFromDraft(clipDraft);
+            const updated = turnsRef.current.map((t) =>
+              t.id === turnId
+                ? {
+                    ...t,
+                    spokenLanguageCode: clipDraft.spokenLanguageCode || t.spokenLanguageCode,
+                    translatedText: clipDraft.translatedText || t.originalText,
+                    wasTranslated: clipDraft.wasTranslated,
+                    translationPending: false,
+                    translationError: null,
+                    extractedSnapshot: snapshot,
+                  }
+                : t
+            );
+            turnsRef.current = updated;
+            setTurns(updated);
           }
-          case 'method':
-            setMethod(target.extractedValue);
-            break;
-          case 'pickupDeadline':
-            setPickupDeadline(target.extractedValue);
-            break;
-          case 'notes':
-            setNotes(target.extractedValue);
-            break;
+
+          if (requestId !== draftSyncRequestIdRef.current) {
+            return;
+          }
+
+          setExtracted(clipDraft);
+          const recalculated = recalculateDraftFromExtraction(
+            draftRef.current,
+            dirtyFieldsRef.current,
+            clipDraft,
+            {
+              timezone,
+              turns: turnsRef.current,
+              manualPreservedPhrases: manualPhrasesRef.current,
+              removedPreservedPhrases: removedPhrasesRef.current,
+            }
+          );
+          applyDraftState(recalculated.nextDraft);
+          setManualConflicts(recalculated.manualConflicts);
+          setDraftSyncStatus('synced');
+          setVoiceNotice(null);
+        } catch (err) {
+          if (err instanceof Error && err.name === 'AbortError') return;
+          if (!mountedRef.current) return;
+          const msg =
+            err instanceof Error
+              ? err.message
+              : 'Could not translate or extract this clip. You can edit manually.';
+
+          if (turnRevisionMapRef.current.get(turnId) === nextRev) {
+            const updated = turnsRef.current.map((t) =>
+              t.id === turnId
+                ? { ...t, translationPending: false, translationError: null }
+                : t
+            );
+            turnsRef.current = updated;
+            setTurns(updated);
+          }
+
+          if (requestId === draftSyncRequestIdRef.current) {
+            setDraftSyncStatus('error');
+            setVoiceError(msg);
+          }
+        }
+        return;
+      }
+
+      // Multi-turn path: mark checking right away (blocks Confirm and save while pending),
+      // translate the new clip immediately, then recalculate from the full current turn list.
+      draftSyncRequestIdRef.current += 1;
+      const pendingTurnBatchId = draftSyncRequestIdRef.current;
+      draftSyncAbortRef.current?.abort();
+      setDraftSyncStatus('checking');
+
+      try {
+        const clipDraft = await callExtractEndpoint(
+          trimmed,
+          params.spokenLanguageCode || 'unknown',
+          params.capturedAt
+        );
+        if (!mountedRef.current) return;
+
+        const stillSameTurn =
+          turnRevisionMapRef.current.get(turnId) === nextRev &&
+          turnsRef.current.some((t) => t.id === turnId);
+
+        if (stillSameTurn) {
+          const snapshot = createTurnSnapshotFromDraft(clipDraft);
+          const updated = turnsRef.current.map((t) =>
+            t.id === turnId
+              ? {
+                  ...t,
+                  spokenLanguageCode: clipDraft.spokenLanguageCode || t.spokenLanguageCode,
+                  translatedText: clipDraft.translatedText || t.originalText,
+                  wasTranslated: clipDraft.wasTranslated,
+                  translationPending: false,
+                  translationError: null,
+                  extractedSnapshot: snapshot,
+                }
+              : t
+          );
+          turnsRef.current = updated;
+          setTurns(updated);
+        }
+      } catch {
+        if (!mountedRef.current) return;
+        if (turnRevisionMapRef.current.get(turnId) === nextRev) {
+          const updated = turnsRef.current.map((t) =>
+            t.id === turnId
+              ? {
+                  ...t,
+                  translationPending: false,
+                  translationError: 'Translation unavailable — showing original wording.',
+                }
+              : t
+          );
+          turnsRef.current = updated;
+          setTurns(updated);
         }
       }
-      setConflicts((prev) => prev.filter((item) => item.field !== field));
+
+      if (!mountedRef.current) return;
+      // Only trigger full recalculation if no newer turn mutation superseded this turn addition
+      if (pendingTurnBatchId === draftSyncRequestIdRef.current) {
+        void recalculateFromTurns(turnsRef.current);
+      }
     },
-    [conflicts]
+    [applyDraftState, callExtractEndpoint, isGuest, recalculateFromTurns, storageMode, timezone]
   );
+
+  const handleEditTurn = useCallback(
+    async (turnId: string, nextOriginalText: string) => {
+      const trimmed = nextOriginalText.trim();
+      if (!trimmed) return;
+      const existing = turnsRef.current.find((t) => t.id === turnId);
+      if (!existing) return;
+
+      const nextRev = (turnRevisionMapRef.current.get(turnId) ?? 0) + 1;
+      turnRevisionMapRef.current.set(turnId, nextRev);
+
+      const updatedTurns = turnsRef.current.map((t) =>
+        t.id === turnId
+          ? {
+              ...t,
+              originalText: trimmed,
+              translatedText: trimmed,
+              wasTranslated: false,
+              translationPending: true,
+              translationError: null,
+              extractedSnapshot: null,
+            }
+          : t
+      );
+      turnsRef.current = updatedTurns;
+      setTurns(updatedTurns);
+
+      if (isGuest || storageMode === 'preview') {
+        const localUpdated = updatedTurns.map((t) =>
+          t.id === turnId ? { ...t, translationPending: false } : t
+        );
+        turnsRef.current = localUpdated;
+        setTurns(localUpdated);
+        setDraftSyncStatus('idle');
+        return;
+      }
+
+      draftSyncRequestIdRef.current += 1;
+      const editBatchId = draftSyncRequestIdRef.current;
+      draftSyncAbortRef.current?.abort();
+      setDraftSyncStatus('checking');
+      setVoiceError(null);
+
+      try {
+        const clipDraft = await callExtractEndpoint(
+          trimmed,
+          existing.spokenLanguageCode || 'unknown',
+          existing.capturedAt
+        );
+        if (!mountedRef.current) return;
+        if (
+          turnRevisionMapRef.current.get(turnId) === nextRev &&
+          turnsRef.current.some((t) => t.id === turnId)
+        ) {
+          const snapshot = createTurnSnapshotFromDraft(clipDraft);
+          const refreshed = turnsRef.current.map((t) =>
+            t.id === turnId
+              ? {
+                  ...t,
+                  spokenLanguageCode: clipDraft.spokenLanguageCode || t.spokenLanguageCode,
+                  translatedText: clipDraft.translatedText || t.originalText,
+                  wasTranslated: clipDraft.wasTranslated,
+                  translationPending: false,
+                  translationError: null,
+                  extractedSnapshot: snapshot,
+                }
+              : t
+          );
+          turnsRef.current = refreshed;
+          setTurns(refreshed);
+        }
+      } catch {
+        if (!mountedRef.current) return;
+        if (turnRevisionMapRef.current.get(turnId) === nextRev) {
+          const refreshed = turnsRef.current.map((t) =>
+            t.id === turnId
+              ? { ...t, translationPending: false, translationError: null }
+              : t
+          );
+          turnsRef.current = refreshed;
+          setTurns(refreshed);
+        }
+      }
+
+      if (!mountedRef.current) return;
+      if (editBatchId === draftSyncRequestIdRef.current) {
+        void recalculateFromTurns(turnsRef.current);
+      }
+    },
+    [callExtractEndpoint, isGuest, recalculateFromTurns, storageMode]
+  );
+
+  const handleDeleteTurn = useCallback(
+    (turnId: string) => {
+      turnRevisionMapRef.current.delete(turnId);
+      const nextTurns = turnsRef.current.filter((t) => t.id !== turnId);
+      turnsRef.current = nextTurns;
+      setTurns(nextTurns);
+      void recalculateFromTurns(nextTurns);
+    },
+    [recalculateFromTurns]
+  );
+
+  const handleLoadGuestSample = useCallback(() => {
+    if (!isGuest && storageMode !== 'preview') return;
+    const nowIso = new Date().toISOString();
+    const sample = createGuestDemoSampleDraft(nowIso);
+    setCapturedAt(nowIso);
+    setCustomerReference(sample.customerReference);
+    setGarment(sample.fields.garment);
+    setAlteration(sample.fields.alteration);
+    setAmount(sample.fields.measurement);
+    const mappedUnit = applyUnitToDraft(sample.fields.unit);
+    setUnit(mappedUnit.unit);
+    setCustomUnit(mappedUnit.customUnit);
+    setMethod(sample.fields.method);
+    setPickupDeadline(sample.fields.pickupDeadline);
+    setNotes(sample.fields.notes);
+    setPreservedPhrases(sample.fields.preservedPhrases);
+    turnsRef.current = sample.turns;
+    setTurns(sample.turns);
+    setExtracted(null);
+    setManualConflicts([]);
+    setResolvedConflictIds(new Set());
+    setDraftSyncStatus('idle');
+    setVoiceError(null);
+    setVoiceNotice('Loaded fictional demo sample locally (no AI call). Click Review ticket or Type instead to edit.');
+  }, [isGuest, storageMode]);
+
+  // Audio transcription flow (reuses existing POST /api/voice/transcribe untouched)
+  const transcribeRecordedBlob = useCallback(
+    async (blob: Blob, clipSpeaker: DraftTurnSpeaker, clipLang: SarvamSttLanguageCode) => {
+      if (isGuest || storageMode === 'preview') {
+        setRecordingState('idle');
+        setVoiceError(
+          'Live voice transcription requires a signed-in shop account. Switch to Type instead in guest demo mode.'
+        );
+        return;
+      }
+      const validation = validateAudioUpload(blob.size, blob.type || recordedMimeRef.current);
+      if (!validation.ok) {
+        setRecordingState('idle');
+        setVoiceError(validation.error);
+        return;
+      }
+
+      setRecordingState('transcribing');
+      setVoiceError(null);
+      setVoiceNotice('Transcribing clip…');
+
+      try {
+        const token = await getAuthToken();
+        const formData = new FormData();
+        const ext = fileExtensionForAudioMime(validation.normalizedMime);
+        formData.append('file', blob, `instruction.${ext}`);
+        formData.append('languageCode', clipLang);
+
+        const response = await fetch('/api/voice/transcribe', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+          },
+          body: formData,
+        });
+
+        const payload = (await response.json().catch(() => ({}))) as {
+          transcript?: string;
+          detectedLanguageCode?: string;
+          capturedAt?: string;
+          error?: string;
+        };
+
+        if (!response.ok || !payload.transcript) {
+          throw new Error(
+            payload.error ||
+              'Could not transcribe the recording. Try again or use Type instead.'
+          );
+        }
+
+        if (!mountedRef.current) return;
+
+        const captureIso = payload.capturedAt || new Date().toISOString();
+        const detectedCode = payload.detectedLanguageCode || clipLang;
+        if (isValidSttLanguageCode(detectedCode)) {
+          setSpokenLanguageCode(detectedCode);
+        }
+
+        setRecordingState('idle');
+        setElapsedSeconds(0);
+        setVoiceNotice(null);
+
+        await appendAndProcessTurn({
+          speaker: clipSpeaker,
+          spokenLanguageCode: detectedCode,
+          originalText: payload.transcript,
+          capturedAt: captureIso,
+        });
+      } catch (err) {
+        if (!mountedRef.current) return;
+        setRecordingState('idle');
+        setElapsedSeconds(0);
+        setVoiceNotice(null);
+        setVoiceError(
+          err instanceof Error
+            ? err.message
+            : 'Transcription failed. Try again or switch to Type instead.'
+        );
+      }
+    },
+    [appendAndProcessTurn, getAuthToken, isGuest, storageMode]
+  );
+
+  const stopRecording = useCallback(
+    (reason?: 'limit' | 'user') => {
+      const recorder = mediaRecorderRef.current;
+      if (!recorder || recorder.state === 'inactive') {
+        releaseMicrophone();
+        setRecordingState('idle');
+        return;
+      }
+      if (reason === 'limit') {
+        setVoiceNotice(`Reached ${MAX_RECORDING_SECONDS}s clip limit — transcribing now.`);
+      }
+      try {
+        recorder.stop();
+      } catch {
+        releaseMicrophone();
+        setRecordingState('idle');
+      }
+    },
+    [releaseMicrophone]
+  );
+
+  const cancelRecording = useCallback(() => {
+    cancelledRef.current = true;
+    chunksRef.current = [];
+    const recorder = mediaRecorderRef.current;
+    if (recorder && recorder.state !== 'inactive') {
+      try {
+        recorder.stop();
+      } catch {
+        // Ignore stop failure
+      }
+    }
+    releaseMicrophone();
+    setRecordingState('idle');
+    setElapsedSeconds(0);
+    setVoiceNotice('Recording cancelled. Microphone released.');
+    setVoiceError(null);
+  }, [releaseMicrophone]);
+
+  const startRecording = useCallback(async () => {
+    setVoiceError(null);
+    setVoiceNotice(null);
+
+    if (isGuest || storageMode === 'preview') {
+      return;
+    }
+
+    if (
+      typeof navigator === 'undefined' ||
+      !navigator.mediaDevices ||
+      typeof navigator.mediaDevices.getUserMedia !== 'function' ||
+      typeof MediaRecorder === 'undefined'
+    ) {
+      setMicUnavailableReason(
+        'This browser does not support in-browser audio recording. Use Type instead or Paste / dictate below.'
+      );
+      return;
+    }
+
+    const mimeType = pickSupportedRecorderMime();
+    if (!mimeType) {
+      setMicUnavailableReason(
+        'No compatible audio recording format was found in this browser. Use Type instead or Paste / dictate below.'
+      );
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (!mountedRef.current) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+
+      setMicUnavailableReason(null);
+      mediaStreamRef.current = stream;
+      setActiveStream(stream);
+      chunksRef.current = [];
+      cancelledRef.current = false;
+      recordedMimeRef.current = mimeType;
+      recordingSpeakerRef.current = speaker;
+      recordingLangRef.current = spokenLanguageCode;
+
+      let recorder: MediaRecorder;
+      try {
+        recorder = new MediaRecorder(stream, { mimeType });
+      } catch {
+        recorder = new MediaRecorder(stream);
+        recordedMimeRef.current = recorder.mimeType || 'audio/webm';
+      }
+
+      mediaRecorderRef.current = recorder;
+
+      recorder.ondataavailable = (event: BlobEvent) => {
+        if (event.data && event.data.size > 0) {
+          chunksRef.current.push(event.data);
+        }
+      };
+
+      recorder.onerror = () => {
+        releaseMicrophone();
+        if (mountedRef.current) {
+          setRecordingState('idle');
+          setElapsedSeconds(0);
+          setVoiceError('Recording stopped unexpectedly. Try again or use Type instead.');
+        }
+      };
+
+      recorder.onstop = () => {
+        const wasCancelled = cancelledRef.current;
+        const collectedChunks = chunksRef.current;
+        const finalMime = recorder.mimeType || recordedMimeRef.current || 'audio/webm';
+        const clipSpeaker = recordingSpeakerRef.current;
+        const clipLang = recordingLangRef.current;
+        chunksRef.current = [];
+        releaseMicrophone();
+
+        if (!mountedRef.current || wasCancelled) {
+          return;
+        }
+
+        const blob = new Blob(collectedChunks, { type: finalMime });
+        void transcribeRecordedBlob(blob, clipSpeaker, clipLang);
+      };
+
+      recorder.start(250);
+      setRecordingState('recording');
+      setElapsedSeconds(0);
+
+      const startedAt = Date.now();
+      timerRef.current = setInterval(() => {
+        const seconds = Math.floor((Date.now() - startedAt) / 1000);
+        if (!mountedRef.current) return;
+        setElapsedSeconds(seconds);
+        if (seconds >= MAX_RECORDING_SECONDS) {
+          stopRecording('limit');
+        }
+      }, 250);
+    } catch (err) {
+      releaseMicrophone();
+      setRecordingState('idle');
+      setElapsedSeconds(0);
+      const mapped = mapMediaErrorMessage(err);
+      if (mapped.unavailable) {
+        setMicUnavailableReason(mapped.message);
+      } else {
+        setVoiceError(mapped.message);
+      }
+    }
+  }, [isGuest, releaseMicrophone, speaker, spokenLanguageCode, stopRecording, storageMode, transcribeRecordedBlob]);
+
+  const handleRetryMic = useCallback(() => {
+    setMicUnavailableReason(null);
+    void startRecording();
+  }, [startRecording]);
+
+  // Safe mode switching & navigation when recording is active
+  const requestSwitchToManual = useCallback(() => {
+    if (recordingState === 'recording') {
+      setPendingSwitch('manual');
+      return;
+    }
+    setPreviousCaptureView('manual');
+    setView('manual');
+  }, [recordingState]);
+
+  const requestBackToDashboard = useCallback(() => {
+    if (recordingState === 'recording') {
+      setPendingSwitch('dashboard');
+      return;
+    }
+    router.push('/dashboard');
+  }, [recordingState, router]);
+
+  const handleConfirmSwitchStopAndKeep = useCallback(() => {
+    const target = pendingSwitch;
+    setPendingSwitch(null);
+    stopRecording('user');
+    if (target === 'manual') {
+      setPreviousCaptureView('manual');
+      setView('manual');
+    }
+  }, [pendingSwitch, stopRecording]);
+
+  const handleConfirmSwitchDiscard = useCallback(() => {
+    const target = pendingSwitch;
+    setPendingSwitch(null);
+    cancelRecording();
+    if (target === 'manual') {
+      setPreviousCaptureView('manual');
+      setView('manual');
+    } else if (target === 'dashboard') {
+      router.push('/dashboard');
+    }
+  }, [cancelRecording, pendingSwitch, router]);
+
+  // Field change handlers (mark edited fields dirty so recalculation preserves manual work)
+  const markDirty = useCallback((field: MergeFieldKey) => {
+    dirtyFieldsRef.current.add(field);
+  }, []);
+
+  const handleGarmentChange = useCallback(
+    (v: string) => {
+      markDirty('garment');
+      setGarment(v);
+      if (saveError) setSaveError(null);
+    },
+    [markDirty, saveError]
+  );
+
+  const handleAlterationChange = useCallback(
+    (v: string) => {
+      markDirty('alteration');
+      setAlteration(v);
+      if (saveError) setSaveError(null);
+    },
+    [markDirty, saveError]
+  );
+
+  const handleAmountChange = useCallback(
+    (v: string) => {
+      markDirty('amount');
+      setAmount(v);
+      if (saveError) setSaveError(null);
+    },
+    [markDirty, saveError]
+  );
+
+  const handleUnitChange = useCallback(
+    (v: string) => {
+      markDirty('unit');
+      setUnit(v);
+    },
+    [markDirty]
+  );
+
+  const handleCustomUnitChange = useCallback(
+    (v: string) => {
+      markDirty('unit');
+      setCustomUnit(v);
+    },
+    [markDirty]
+  );
+
+  const handleMethodChange = useCallback(
+    (v: string) => {
+      markDirty('method');
+      setMethod(v);
+      if (saveError) setSaveError(null);
+    },
+    [markDirty, saveError]
+  );
+
+  const handlePickupDeadlineChange = useCallback(
+    (v: string) => {
+      markDirty('pickupDeadline');
+      setPickupDeadline(v);
+    },
+    [markDirty]
+  );
+
+  const handleNotesChange = useCallback(
+    (v: string) => {
+      markDirty('notes');
+      setNotes(v);
+    },
+    [markDirty]
+  );
+
+  const handleRemovePreservedPhrase = useCallback((phrase: string) => {
+    removedPhrasesRef.current.add(phrase.toLowerCase());
+    manualPhrasesRef.current.delete(phrase);
+    setPreservedPhrases((prev) => prev.filter((p) => p !== phrase));
+  }, []);
 
   const handleApplyCustomerReference = useCallback((value: string) => {
     setCustomerReference(value.trim().slice(0, 60));
   }, []);
 
-  const handleClearIntake = useCallback(() => {
-    setTranscript('');
-    setExtracted(null);
-    setConflicts([]);
+  // Conflict resolution on Review
+  const criticalConflicts = useMemo(
+    () =>
+      detectCriticalConflicts({
+        turns,
+        extracted,
+        manualConflicts,
+        resolvedConflictIds,
+      }),
+    [extracted, manualConflicts, resolvedConflictIds, turns]
+  );
+
+  const handleSelectConflictOption = useCallback(
+    (conflict: CriticalConflict, option: CriticalConflictOption) => {
+      switch (conflict.field) {
+        case 'garment':
+          dirtyFieldsRef.current.add('garment');
+          setGarment(option.value);
+          break;
+        case 'alteration':
+          dirtyFieldsRef.current.add('alteration');
+          setAlteration(option.value);
+          break;
+        case 'amount':
+          dirtyFieldsRef.current.add('amount');
+          setAmount(option.value);
+          if (option.unitValue) {
+            dirtyFieldsRef.current.add('unit');
+            const mapped = applyUnitToDraft(option.unitValue);
+            setUnit(mapped.unit);
+            setCustomUnit(mapped.customUnit);
+          }
+          break;
+        case 'unit': {
+          dirtyFieldsRef.current.add('unit');
+          const mapped = applyUnitToDraft(option.value);
+          setUnit(mapped.unit);
+          setCustomUnit(mapped.customUnit);
+          break;
+        }
+        case 'method':
+          dirtyFieldsRef.current.add('method');
+          setMethod(option.value);
+          break;
+        case 'pickupDeadline':
+          dirtyFieldsRef.current.add('pickupDeadline');
+          setPickupDeadline(option.value);
+          break;
+        case 'notes':
+          dirtyFieldsRef.current.add('notes');
+          setNotes(option.value);
+          break;
+        default:
+          break;
+      }
+
+      setResolvedConflictIds((prev) => {
+        const next = new Set(prev);
+        next.add(conflict.id);
+        return next;
+      });
+      if (conflict.field !== 'instruction') {
+        setManualConflicts((prev) => prev.filter((c) => c.field !== conflict.field));
+      }
+      if (saveError) setSaveError(null);
+    },
+    [saveError]
+  );
+
+  const handleAcknowledgeConflict = useCallback((conflictId: string) => {
+    setResolvedConflictIds((prev) => {
+      const next = new Set(prev);
+      next.add(conflictId);
+      return next;
+    });
   }, []);
 
-  const removePreservedPhrase = useCallback((phraseToRemove: string) => {
-    setPreservedPhrases((prev) => prev.filter((p) => p !== phraseToRemove));
-  }, []);
+  const combinedTurns = useMemo(() => buildCombinedTurnsTranscript(turns), [turns]);
 
   const previewSummary = useMemo(() => {
     const clean = sanitizeAlterationFields({
@@ -208,19 +1246,50 @@ function NewTicketInner() {
     return buildInstructionSummary(clean);
   }, [garment, alteration, amount, resolvedUnit, method, pickupDeadline, preservedPhrases, notes]);
 
+  const canReviewFromVoice = useMemo(() => {
+    return (
+      turns.length > 0 ||
+      Boolean(
+        garment.trim() ||
+          alteration.trim() ||
+          amount.trim() ||
+          method.trim() ||
+          notes.trim()
+      )
+    );
+  }, [alteration, amount, garment, method, notes, turns.length]);
+
   if (!shop) return null;
 
   const handleSave = async (modeAction: 'awaiting' | 'confirm') => {
     if (submittingLockRef.current) return;
 
+    // Confirm and save is strictly blocked while latest turns check is pending or conflicts are unresolved
+    if (modeAction === 'confirm') {
+      if (draftSyncStatus === 'checking') {
+        setSaveError(
+          'Latest turns are still being checked. Wait a moment or use Save as awaiting.'
+        );
+        return;
+      }
+      if (criticalConflicts.length > 0) {
+        setSaveError(
+          'Resolve the highlighted conflicts before confirming, or use Save as awaiting.'
+        );
+        return;
+      }
+    }
+
     if (!garment.trim() || !alteration.trim() || !amount.trim() || !method.trim()) {
-      setError('Please fill in garment, alteration, amount, and method before saving.');
+      setSaveError(
+        'Please fill in requested garment, alteration, amount, and method before saving.'
+      );
       return;
     }
 
     submittingLockRef.current = true;
     setSubmitting(modeAction);
-    setError(null);
+    setSaveError(null);
 
     const fields = sanitizeAlterationFields({
       garment,
@@ -234,23 +1303,26 @@ function NewTicketInner() {
     });
 
     const summary = buildInstructionSummary(fields);
-    const ownerLanguage = shop.defaultOwnerLanguage || 'en';
-    const trimmedTranscript = transcript.trim();
-    const hasVoiceOrDictatedText = trimmedTranscript.length > 0;
+    const hasTurns = turns.length > 0;
+    const rawCombinedOriginal = turns
+      .map((t, i) => `Turn ${i + 1} (${t.speaker === 'owner' ? 'Tailor' : 'Customer'}): ${t.originalText.trim()}`)
+      .join('\n');
 
-    const spokenLanguage = hasVoiceOrDictatedText
+    const spokenLanguage = hasTurns
       ? extracted?.spokenLanguage ||
-        mapBcp47ToFirestoreLanguage(spokenLanguageCode, trimmedTranscript)
+        mapBcp47ToFirestoreLanguage(
+          turns[0]?.spokenLanguageCode || spokenLanguageCode,
+          rawCombinedOriginal
+        )
       : ownerLanguage;
 
-    const originalTranscriptToSave = hasVoiceOrDictatedText ? trimmedTranscript : summary;
-    const translatedTextToSave =
-      hasVoiceOrDictatedText && extracted && extracted.originalTranscript === trimmedTranscript
-        ? extracted.translatedText || trimmedTranscript
-        : originalTranscriptToSave;
+    const originalTranscriptToSave = hasTurns ? rawCombinedOriginal : summary;
+    const translatedTextToSave = hasTurns
+      ? combinedTurns.text || rawCombinedOriginal
+      : summary;
 
     try {
-      const created = await createTicketWithRevision('firebase', shop.shopId, {
+      const created = await createTicketWithRevision(storageMode, shop.shopId, {
         clientTicketId: clientTicketIdRef.current,
         customerName: '',
         customerReference: customerReference.trim(),
@@ -262,12 +1334,13 @@ function NewTicketInner() {
         translatedText: translatedTextToSave,
         fields,
         instructionAt: capturedAt,
+        turns: buildTurnsForPersistence(turns, ownerLanguage),
         modeAction,
       });
 
       router.replace(`/tickets/${created.ticket.ticketId}`);
     } catch (err) {
-      setError(
+      setSaveError(
         err instanceof Error
           ? err.message
           : 'Could not save the ticket right now. You can safely retry without creating duplicates.'
@@ -277,384 +1350,278 @@ function NewTicketInner() {
     }
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    void handleSave('awaiting');
+  const sharedFieldProps = {
+    customerReference,
+    onCustomerReferenceChange: setCustomerReference,
+    garment,
+    onGarmentChange: handleGarmentChange,
+    alteration,
+    onAlterationChange: handleAlterationChange,
+    amount,
+    onAmountChange: handleAmountChange,
+    unit,
+    onUnitChange: handleUnitChange,
+    customUnit,
+    onCustomUnitChange: handleCustomUnitChange,
+    method,
+    onMethodChange: handleMethodChange,
+    pickupDeadline,
+    onPickupDeadlineChange: handlePickupDeadlineChange,
+    notes,
+    onNotesChange: handleNotesChange,
+    preservedPhrases,
+    onRemovePreservedPhrase: handleRemovePreservedPhrase,
+    extracted,
+    timezone,
   };
 
-  const missingSet = new Set(Array.isArray(extracted?.missingFields) ? extracted.missingFields : []);
-
   return (
-    <div className="mx-auto max-w-[1040px] px-4 py-8 sm:px-8 sm:py-10 lg:px-12">
-      <div className="mb-6">
-        <Link
-          href="/dashboard"
-          className="fx-focus inline-flex items-center gap-1.5 text-sm font-semibold text-[var(--fx-ink-muted)] hover:text-[var(--fx-ink)]"
-        >
-          <ArrowLeft className="h-4 w-4" aria-hidden="true" />
-          <span>Back to dashboard</span>
-        </Link>
-      </div>
-
-      <div className="border-b border-[var(--fx-ink-line)] pb-6">
-        <p className="text-xs font-semibold text-[var(--fx-ink-muted)]">
-          {shop.shopName} · {shop.shopCode}
-        </p>
-        <h1 className="mt-1 text-[28px] sm:text-[34px] font-extrabold tracking-[-0.03em] leading-[1.1] text-[var(--fx-ink)]">
-          New alteration ticket
-        </h1>
-        <p className="mt-1.5 text-sm sm:text-[15px] text-[var(--fx-ink-muted)]">
-          Record the customer&apos;s instruction clearly, dictate with Wispr Flow, or fill in the ticket manually below. Saving assigns a sequential ticket number and opens the ticket for confirmation or future corrections.
-        </p>
-      </div>
-
-      <VoiceIntakePanel
-        getAuthToken={getAuthToken}
-        ownerLanguage={shop.defaultOwnerLanguage || 'en'}
-        timezone={shop.timezone || 'Asia/Kolkata'}
-        capturedAt={capturedAt}
-        transcript={transcript}
-        onTranscriptChange={setTranscript}
-        spokenLanguageCode={spokenLanguageCode}
-        onSpokenLanguageCodeChange={setSpokenLanguageCode}
-        extracted={extracted}
-        conflicts={conflicts}
-        onRecordingCaptured={handleRecordingCaptured}
-        onExtracted={handleExtracted}
-        onResolveConflict={handleResolveConflict}
-        onApplyCustomerReference={handleApplyCustomerReference}
-        onClearIntake={handleClearIntake}
-      />
-
-      <form onSubmit={handleSubmit} className="mt-7 space-y-7" noValidate>
-        {/* Instruction captured timestamp notice (separate from pickup deadline) */}
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-[10px] border-[1.5px] border-[var(--fx-ink)]/30 bg-[var(--fx-cream-card)] px-4 py-3 text-xs sm:text-sm">
-          <div className="flex items-center gap-2 font-semibold text-[var(--fx-ink)]">
-            <Clock className="h-4 w-4 shrink-0 text-[var(--fx-ink-muted)]" aria-hidden="true" />
-            <span>Instruction captured:</span>
-            <span className="tabular-nums font-bold">
-              {formatShopTimestamp(capturedAt, shop.timezone)}
-            </span>
-          </div>
-          <span className="text-xs text-[var(--fx-ink-muted)]">
-            Stored separately from pickup deadline
-          </span>
-        </div>
-
-        <div className="rounded-[14px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-cream-card)] p-5 sm:p-7 fx-editorial-shadow-sm space-y-6">
-          <div className="grid grid-cols-1 gap-5 sm:grid-cols-2">
-            <div>
-              <label
-                htmlFor="ticket-customer-ref"
-                className="block text-sm font-bold text-[var(--fx-ink)]"
+    <MotionConfig reducedMotion="user">
+      <div className="flex h-full min-h-0 flex-1 flex-col overflow-hidden bg-[var(--fx-cream)] text-[var(--fx-ink)]">
+        {/* Dedicated compact fixed workspace header matching Before the Cut signed-in styling */}
+        <header className="shrink-0 border-b border-[var(--fx-ink-line)] bg-[var(--fx-cream)] pt-[env(safe-area-inset-top)]">
+          <div className="mx-auto flex min-h-14 sm:min-h-16 max-w-[1440px] items-center justify-between gap-2.5 px-4 py-2 sm:px-8 lg:px-12">
+            {/* Left: Back to dashboard (Voice/Manual) or Back to capture view (Review) */}
+            {view === 'review' ? (
+              <button
+                type="button"
+                onClick={() => setView(previousCaptureView)}
+                className="fx-focus inline-flex min-h-[44px] items-center gap-1.5 rounded-[8px] px-2 -ml-2 text-sm font-semibold text-[var(--fx-ink-muted)] hover:text-[var(--fx-ink)] whitespace-nowrap"
               >
-                Customer reference
-              </label>
-              <input
-                id="ticket-customer-ref"
-                name="customerReference"
-                type="text"
-                maxLength={60}
-                value={customerReference}
-                onChange={(e) => setCustomerReference(e.target.value)}
-                placeholder="e.g., Meenakshi R. or Slip #14"
-                className="fx-focus mt-1.5 w-full rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-white px-3.5 py-2.5 text-sm font-medium text-[var(--fx-ink)] placeholder:text-[var(--fx-ink-muted)]/60"
-              />
-              <p className="mt-1 text-xs text-[var(--fx-ink-muted)]">
-                Optional name, receipt slip, or walk-in tag.
+                <ArrowLeft className="h-4 w-4 shrink-0" aria-hidden="true" />
+                <span>
+                  {previousCaptureView === 'voice' ? 'Back to voice' : 'Back to manual'}
+                </span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={requestBackToDashboard}
+                className="fx-focus inline-flex min-h-[44px] items-center gap-1.5 rounded-[8px] px-2 -ml-2 text-sm font-semibold text-[var(--fx-ink-muted)] hover:text-[var(--fx-ink)] whitespace-nowrap"
+              >
+                <ArrowLeft className="h-4 w-4 shrink-0" aria-hidden="true" />
+                <span className="hidden sm:inline">Back to dashboard</span>
+                <span className="sm:hidden">Dashboard</span>
+              </button>
+            )}
+
+            {/* Center title + subtle shop context */}
+            <div className="min-w-0 text-center">
+              <div className="flex items-center justify-center gap-2">
+                <h1 className="truncate text-[16px] sm:text-[18px] font-extrabold tracking-[-0.02em] text-[var(--fx-ink)]">
+                  {view === 'review' ? 'Review ticket' : 'New ticket'}
+                </h1>
+                {isGuest && (
+                  <span className="inline-flex shrink-0 items-center rounded-[5px] border border-[var(--fx-ink)]/40 bg-[var(--fx-gold)]/55 px-1.5 py-0.5 text-[10px] font-extrabold uppercase tracking-[0.04em] text-[var(--fx-ink)]">
+                    Guest demo
+                  </span>
+                )}
+              </div>
+              <p className="hidden sm:block truncate text-[11px] font-medium text-[var(--fx-ink-muted)]">
+                {shop.shopName} · <span className="font-mono tabular-nums">{shop.shopCode}</span>
               </p>
             </div>
 
-            <div>
-              <label
-                htmlFor="ticket-garment"
-                className="block text-sm font-bold text-[var(--fx-ink)]"
+            {/* Right: Mode switcher */}
+            {view === 'voice' && (
+              <button
+                type="button"
+                onClick={requestSwitchToManual}
+                className="fx-focus inline-flex min-h-[44px] shrink-0 items-center gap-1.5 rounded-[8px] border border-[var(--fx-ink)]/30 bg-[var(--fx-cream-card)] px-3 sm:px-3.5 py-2 text-xs sm:text-sm font-semibold text-[var(--fx-ink)] whitespace-nowrap transition-colors duration-150 hover:border-[var(--fx-ink)] hover:bg-[var(--fx-lilac)]/35"
               >
-                Garment <span className="text-red-700" aria-hidden="true">*</span>
-                {missingSet.has('garment') && !garment.trim() && (
-                  <span className="ml-2 text-xs font-extrabold text-amber-800">Needs input</span>
+                <Keyboard className="h-4 w-4 text-[var(--fx-ink-muted)]" aria-hidden="true" />
+                <span>Type instead</span>
+              </button>
+            )}
+
+            {view === 'manual' && (
+              <button
+                type="button"
+                onClick={() => {
+                  setPreviousCaptureView('voice');
+                  setView('voice');
+                }}
+                className="fx-focus inline-flex min-h-[44px] shrink-0 items-center gap-1.5 rounded-[8px] border border-[var(--fx-ink)]/30 bg-[var(--fx-cream-card)] px-3 sm:px-3.5 py-2 text-xs sm:text-sm font-semibold text-[var(--fx-ink)] whitespace-nowrap transition-colors duration-150 hover:border-[var(--fx-ink)] hover:bg-[var(--fx-lilac)]/35"
+              >
+                <Mic className="h-4 w-4 text-[var(--fx-ink-muted)]" aria-hidden="true" />
+                <span>Back to voice</span>
+              </button>
+            )}
+
+            {view === 'review' && (
+              <button
+                type="button"
+                onClick={() => {
+                  const target = previousCaptureView === 'voice' ? 'manual' : 'voice';
+                  setPreviousCaptureView(target);
+                  setView(target);
+                }}
+                className="fx-focus inline-flex min-h-[44px] shrink-0 items-center gap-1.5 rounded-[8px] border border-[var(--fx-ink)]/30 bg-[var(--fx-cream-card)] px-3 sm:px-3.5 py-2 text-xs sm:text-sm font-semibold text-[var(--fx-ink)] whitespace-nowrap transition-colors duration-150 hover:border-[var(--fx-ink)] hover:bg-[var(--fx-lilac)]/35"
+              >
+                {previousCaptureView === 'voice' ? (
+                  <>
+                    <Keyboard className="h-4 w-4 text-[var(--fx-ink-muted)]" aria-hidden="true" />
+                    <span className="hidden sm:inline">Manual view</span>
+                    <span className="sm:hidden">Manual</span>
+                  </>
+                ) : (
+                  <>
+                    <Mic className="h-4 w-4 text-[var(--fx-ink-muted)]" aria-hidden="true" />
+                    <span className="hidden sm:inline">Add voice</span>
+                    <span className="sm:hidden">Voice</span>
+                  </>
                 )}
-              </label>
-              <input
-                id="ticket-garment"
-                name="garment"
-                type="text"
-                required
-                maxLength={100}
-                value={garment}
-                onChange={(e) => {
-                  markDirty('garment');
-                  setGarment(e.target.value);
-                }}
-                placeholder="e.g., Silk saree blouse"
-                className="fx-focus mt-1.5 w-full rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-white px-3.5 py-2.5 text-sm font-medium text-[var(--fx-ink)] placeholder:text-[var(--fx-ink-muted)]/60"
-              />
-            </div>
-          </div>
-
-          <div>
-            <label
-              htmlFor="ticket-alteration"
-              className="block text-sm font-bold text-[var(--fx-ink)]"
-            >
-              Alteration <span className="text-red-700" aria-hidden="true">*</span>
-              {missingSet.has('alteration') && !alteration.trim() && (
-                <span className="ml-2 text-xs font-extrabold text-amber-800">Needs input</span>
-              )}
-            </label>
-            <input
-              id="ticket-alteration"
-              name="alteration"
-              type="text"
-              required
-              maxLength={200}
-              value={alteration}
-              onChange={(e) => {
-                markDirty('alteration');
-                setAlteration(e.target.value);
-              }}
-              placeholder="e.g., Shorten both sleeves"
-              className="fx-focus mt-1.5 w-full rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-white px-3.5 py-2.5 text-sm font-medium text-[var(--fx-ink)] placeholder:text-[var(--fx-ink-muted)]/60"
-            />
-          </div>
-
-          <div className="grid grid-cols-1 gap-5 sm:grid-cols-12">
-            <div className="sm:col-span-5">
-              <label
-                htmlFor="ticket-amount"
-                className="block text-sm font-bold text-[var(--fx-ink)]"
-              >
-                Amount <span className="text-red-700" aria-hidden="true">*</span>
-                {missingSet.has('measurement') && !amount.trim() && (
-                  <span className="ml-2 text-xs font-extrabold text-amber-800">Needs input</span>
-                )}
-              </label>
-              <input
-                id="ticket-amount"
-                name="amount"
-                type="text"
-                required
-                maxLength={60}
-                value={amount}
-                onChange={(e) => {
-                  markDirty('amount');
-                  setAmount(e.target.value);
-                }}
-                placeholder="e.g., 1/4 or 1/2"
-                className="fx-focus mt-1.5 w-full rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-white px-3.5 py-2.5 text-sm font-medium text-[var(--fx-ink)] placeholder:text-[var(--fx-ink-muted)]/60"
-              />
-            </div>
-
-            <div className="sm:col-span-4">
-              <label
-                htmlFor="ticket-unit"
-                className="block text-sm font-bold text-[var(--fx-ink)]"
-              >
-                Unit
-              </label>
-              <select
-                id="ticket-unit"
-                name="unit"
-                value={unit}
-                onChange={(e) => {
-                  markDirty('unit');
-                  setUnit(e.target.value);
-                }}
-                className="fx-focus mt-1.5 w-full rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-white px-3.5 py-2.5 text-sm font-medium text-[var(--fx-ink)]"
-              >
-                {UNIT_OPTIONS.map((opt) => (
-                  <option key={opt} value={opt}>
-                    {opt === 'custom' ? 'Other unit...' : opt}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            {unit === 'custom' && (
-              <div className="sm:col-span-3">
-                <label
-                  htmlFor="ticket-custom-unit"
-                  className="block text-sm font-bold text-[var(--fx-ink)]"
-                >
-                  Custom unit
-                </label>
-                <input
-                  id="ticket-custom-unit"
-                  type="text"
-                  maxLength={32}
-                  value={customUnit}
-                  onChange={(e) => {
-                    markDirty('unit');
-                    setCustomUnit(e.target.value);
-                  }}
-                  placeholder="e.g., inches"
-                  className="fx-focus mt-1.5 w-full rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-white px-3.5 py-2.5 text-sm font-medium text-[var(--fx-ink)]"
-                />
-              </div>
+              </button>
             )}
           </div>
+        </header>
 
-          <div>
-            <label
-              htmlFor="ticket-method"
-              className="block text-sm font-bold text-[var(--fx-ink)]"
-            >
-              Method / finish <span className="text-red-700" aria-hidden="true">*</span>
-              {missingSet.has('method') && !method.trim() && (
-                <span className="ml-2 text-xs font-extrabold text-amber-800">Needs confirmation</span>
-              )}
-            </label>
-            <input
-              id="ticket-method"
-              name="method"
-              type="text"
-              required
-              maxLength={140}
-              value={method}
-              onChange={(e) => {
-                markDirty('method');
-                setMethod(e.target.value);
+        {/* Active screen inside the fixed-height shell */}
+        <main className="flex flex-1 min-h-0 flex-col overflow-hidden">
+          {view === 'voice' && (
+            <VoiceCaptureStage
+              isGuest={isGuest}
+              onLoadGuestSample={handleLoadGuestSample}
+              speaker={speaker}
+              onSpeakerChange={setSpeaker}
+              spokenLanguageCode={spokenLanguageCode}
+              onSpokenLanguageCodeChange={setSpokenLanguageCode}
+              recordingState={recordingState}
+              elapsedSeconds={elapsedSeconds}
+              activeStream={activeStream}
+              micUnavailableReason={micUnavailableReason}
+              voiceError={voiceError}
+              voiceNotice={voiceNotice}
+              draftSyncStatus={draftSyncStatus}
+              combinedTranscriptLength={combinedTurns.length}
+              turns={turns}
+              timezone={timezone}
+              canReview={canReviewFromVoice}
+              onStartRecording={() => void startRecording()}
+              onStopRecording={() => stopRecording('user')}
+              onCancelRecording={cancelRecording}
+              onRetryMic={handleRetryMic}
+              onAddTextTurn={(text) =>
+                void appendAndProcessTurn({
+                  speaker,
+                  spokenLanguageCode,
+                  originalText: text,
+                  capturedAt: new Date().toISOString(),
+                })
+              }
+              onEditTurn={(id, text) => void handleEditTurn(id, text)}
+              onDeleteTurn={handleDeleteTurn}
+              onSwitchToManual={requestSwitchToManual}
+              onGoToReview={() => {
+                setPreviousCaptureView('voice');
+                setSaveError(null);
+                setView('review');
               }}
-              placeholder="e.g., Cut and hem, or Fold only, do not cut"
-              className="fx-focus mt-1.5 w-full rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-white px-3.5 py-2.5 text-sm font-medium text-[var(--fx-ink)] placeholder:text-[var(--fx-ink-muted)]/60"
+              onRetryLastSync={() => void recalculateFromTurns(turnsRef.current)}
             />
-          </div>
-
-          <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 pt-2 border-t border-[var(--fx-ink-line)]">
-            <div>
-              <label
-                htmlFor="ticket-pickup"
-                className="block text-sm font-bold text-[var(--fx-ink)]"
-              >
-                Pickup date and time <span className="font-normal text-[var(--fx-ink-muted)]">(optional)</span>
-              </label>
-              <input
-                id="ticket-pickup"
-                name="pickupDeadline"
-                type="datetime-local"
-                value={pickupDeadline}
-                onChange={(e) => {
-                  markDirty('pickupDeadline');
-                  setPickupDeadline(e.target.value);
-                }}
-                className="fx-focus mt-1.5 w-full rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-white px-3.5 py-2.5 text-sm font-medium text-[var(--fx-ink)]"
-              />
-              {extracted?.pickupNeedsReview && !pickupDeadline && (
-                <p className="mt-1 text-xs font-bold text-amber-900">
-                  Heard &ldquo;{extracted.pickupReviewQuote}&rdquo; — choose exact local date &amp; time ({shop.timezone}).
-                </p>
-              )}
-            </div>
-
-            <div>
-              <label
-                htmlFor="ticket-notes"
-                className="block text-sm font-bold text-[var(--fx-ink)]"
-              >
-                Notes <span className="font-normal text-[var(--fx-ink-muted)]">(optional)</span>
-              </label>
-              <input
-                id="ticket-notes"
-                name="notes"
-                type="text"
-                maxLength={300}
-                value={notes}
-                onChange={(e) => {
-                  markDirty('notes');
-                  setNotes(e.target.value);
-                }}
-                placeholder="e.g., Keep gold border intact"
-                className="fx-focus mt-1.5 w-full rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-white px-3.5 py-2.5 text-sm font-medium text-[var(--fx-ink)] placeholder:text-[var(--fx-ink-muted)]/60"
-              />
-            </div>
-          </div>
-
-          {preservedPhrases.length > 0 && (
-            <div className="rounded-[10px] border border-[var(--fx-ink)]/35 bg-white px-4 py-3 space-y-2">
-              <p className="text-xs font-extrabold text-[var(--fx-ink)]">
-                Preserved critical phrases (saved with Rev #1)
-              </p>
-              <div className="flex flex-wrap gap-2">
-                {preservedPhrases.map((phrase) => (
-                  <span
-                    key={phrase}
-                    className="inline-flex items-center gap-1.5 rounded-[6px] border border-[var(--fx-ink)] bg-[var(--fx-cream)] px-2.5 py-1 text-xs font-bold text-[var(--fx-ink)]"
-                  >
-                    <span>{phrase}</span>
-                    <button
-                      type="button"
-                      aria-label={`Remove critical phrase ${phrase}`}
-                      onClick={() => removePreservedPhrase(phrase)}
-                      className="fx-focus rounded p-0.5 text-[var(--fx-ink-muted)] hover:text-red-700"
-                    >
-                      <X className="h-3 w-3" aria-hidden="true" />
-                    </button>
-                  </span>
-                ))}
-              </div>
-            </div>
           )}
 
-          {/* Live instruction summary preview */}
-          <div className="rounded-[10px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-lilac)]/45 px-4 py-3.5">
-            <p className="text-xs font-bold text-[var(--fx-ink-muted)]">
-              Instruction summary preview (Rev #1)
-            </p>
-            <p className="mt-1 text-[15px] font-bold text-[var(--fx-ink)]">
-              {previewSummary}
-            </p>
-          </div>
-        </div>
+          {view === 'manual' && (
+            <ManualEntryStage
+              capturedAt={capturedAt}
+              turnsCount={turns.length}
+              onGoToReview={() => {
+                setPreviousCaptureView('manual');
+                setSaveError(null);
+                setView('review');
+              }}
+              onBackToVoice={() => {
+                setPreviousCaptureView('voice');
+                setView('voice');
+              }}
+              {...sharedFieldProps}
+            />
+          )}
 
-        {error && (
+          {view === 'review' && (
+            <TicketReviewStage
+              capturedAt={capturedAt}
+              previewSummary={previewSummary}
+              resolvedUnit={resolvedUnit}
+              turns={turns}
+              draftSyncStatus={draftSyncStatus}
+              combinedTranscriptLength={combinedTurns.length}
+              criticalConflicts={criticalConflicts}
+              onSelectConflictOption={handleSelectConflictOption}
+              onAcknowledgeConflict={handleAcknowledgeConflict}
+              onApplyCustomerReference={handleApplyCustomerReference}
+              onRetrySync={() => void recalculateFromTurns(turnsRef.current)}
+              submitting={submitting}
+              saveError={saveError}
+              onSave={(modeAction) => void handleSave(modeAction)}
+              {...sharedFieldProps}
+            />
+          )}
+        </main>
+
+        {/* Safe transition modal when attempting to switch modes or leave while recording */}
+        {pendingSwitch && (
           <div
-            role="alert"
-            className="rounded-[10px] border-[1.5px] border-red-700 bg-red-50 px-4 py-3.5 text-sm font-semibold text-red-900"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="recording-switch-title"
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4"
           >
-            {error}
+            <div className="w-full max-w-md rounded-[12px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-cream-card)] p-5 sm:p-6 fx-editorial-shadow space-y-4">
+              <div className="space-y-1.5">
+                <h2
+                  id="recording-switch-title"
+                  className="text-lg font-extrabold tracking-[-0.02em] text-[var(--fx-ink)]"
+                >
+                  Recording in progress (00:{String(Math.min(elapsedSeconds, MAX_RECORDING_SECONDS)).padStart(2, '0')})
+                </h2>
+                <p className="text-sm leading-relaxed text-[var(--fx-ink-muted)]">
+                  {pendingSwitch === 'manual'
+                    ? 'Stop and keep this clip while switching to manual entry, or discard the clip and release the microphone.'
+                    : 'Leaving this ticket will discard the active recording and release the microphone.'}
+                </p>
+              </div>
+
+              <div className="flex flex-col gap-2.5 pt-1">
+                {pendingSwitch === 'manual' && (
+                  <button
+                    type="button"
+                    onClick={handleConfirmSwitchStopAndKeep}
+                    className="fx-focus inline-flex min-h-[44px] w-full items-center justify-center rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-ink)] px-4 py-2.5 text-sm font-bold text-[var(--fx-cream)] hover:bg-[#2A2724]"
+                  >
+                    Stop &amp; keep clip, switch to manual
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={handleConfirmSwitchDiscard}
+                  className="fx-focus inline-flex min-h-[44px] w-full items-center justify-center rounded-[8px] border-[1.5px] border-red-700 bg-red-50 px-4 py-2.5 text-sm font-bold text-red-900 hover:bg-red-100"
+                >
+                  {pendingSwitch === 'manual'
+                    ? 'Discard clip & switch to manual'
+                    : 'Discard clip & leave to dashboard'}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setPendingSwitch(null)}
+                  className="fx-focus inline-flex min-h-[44px] w-full items-center justify-center rounded-[8px] border border-[var(--fx-ink)]/35 bg-white px-4 py-2.5 text-sm font-semibold text-[var(--fx-ink)] hover:border-[var(--fx-ink)]"
+                >
+                  Keep recording
+                </button>
+              </div>
+            </div>
           </div>
         )}
-
-        <div className="flex flex-wrap items-center gap-3.5">
-          <button
-            type="submit"
-            disabled={submitting !== null}
-            className="fx-focus inline-flex items-center justify-center gap-2 rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-ink)] px-6 py-3.5 text-[15px] font-bold text-[var(--fx-cream)] whitespace-nowrap transition-all hover:-translate-y-0.5 hover:bg-[#2A2724] hover:shadow-[3px_3px_0_0_var(--fx-gold)] disabled:opacity-55"
-          >
-            {submitting === 'awaiting' ? (
-              <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-            ) : (
-              <Save className="h-4 w-4 text-[var(--fx-gold)]" aria-hidden="true" />
-            )}
-            <span>
-              {submitting === 'awaiting' ? 'Saving ticket...' : 'Save ticket for confirmation'}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            disabled={submitting !== null}
-            onClick={() => void handleSave('confirm')}
-            className="fx-focus inline-flex items-center justify-center gap-2 rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-gold)] px-5 py-3.5 text-[15px] font-bold text-[var(--fx-ink)] whitespace-nowrap transition-all hover:-translate-y-0.5 fx-editorial-shadow-xs disabled:opacity-55"
-          >
-            {submitting === 'confirm' ? (
-              <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-            ) : (
-              <Check className="h-4 w-4" strokeWidth={2.4} aria-hidden="true" />
-            )}
-            <span>
-              {submitting === 'confirm' ? 'Saving & confirming...' : 'Save & confirm Rev #1'}
-            </span>
-          </button>
-        </div>
-      </form>
-    </div>
+      </div>
+    </MotionConfig>
   );
 }
 
 export function NewTicketClient() {
   return (
-    <ProtectedWorkspaceShell>
+    <ProtectedWorkspaceShell variant="focused">
       <NewTicketInner />
     </ProtectedWorkspaceShell>
   );

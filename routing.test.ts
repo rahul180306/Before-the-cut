@@ -113,5 +113,32 @@ test('auth and routing components do not store login flags in localStorage or du
 
   const shellSrc = readProjectFile('components/ProtectedWorkspaceShell.tsx');
   assert.match(shellSrc, /Retry shop setup/);
-  assert.match(shellSrc, /resolveRouteAccess\('protected', status\)/);
+  assert.match(shellSrc, /resolveRouteAccess\('protected', status, '\/dashboard', isGuest\)/);
+});
+
+test('isolated guest demo session allows protected routes immediately while real Firebase sign-in takes precedence', () => {
+  // Active guest session renders protected routes even while Firebase auth is loading or signed out
+  assert.deepEqual(resolveRouteAccess('protected', 'loading', '/dashboard', true), {
+    action: 'render',
+  });
+  assert.deepEqual(resolveRouteAccess('protected', 'signed-out', '/dashboard', true), {
+    action: 'render',
+  });
+  // Active guest session on /sign-in redirects cleanly to safe workspace path
+  assert.deepEqual(resolveRouteAccess('sign-in', 'signed-out', '/dashboard', true), {
+    action: 'redirect',
+    to: '/dashboard',
+  });
+  assert.deepEqual(resolveRouteAccess('sign-in', 'loading', '/tickets/new', true), {
+    action: 'redirect',
+    to: '/tickets/new',
+  });
+  // Real Firebase signed-in status always takes precedence over guest mode
+  assert.deepEqual(resolveRouteAccess('landing', 'signed-in', '/dashboard', true), {
+    action: 'redirect',
+    to: '/dashboard',
+  });
+  assert.deepEqual(resolveRouteAccess('protected', 'signed-in', '/dashboard', false), {
+    action: 'render',
+  });
 });

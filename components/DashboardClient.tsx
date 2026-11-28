@@ -755,7 +755,7 @@ export function DashboardView({
 }
 
 function DashboardInner() {
-  const { shop } = useAuth();
+  const { shop, storageMode } = useAuth();
 
   const [tickets, setTickets] = useState<TicketRecord[]>([]);
   const [loading, setLoading] = useState(true);
@@ -769,7 +769,7 @@ function DashboardInner() {
     let active = true;
 
     const unsubscribe = subscribeTickets(
-      'firebase',
+      storageMode,
       activeShopId,
       (rows) => {
         if (!active) return;
@@ -783,7 +783,9 @@ function DashboardInner() {
         setError({
           code,
           message:
-            'We could not reach your alteration queue in Firestore. Your existing tickets are safe — retry loading to reconnect.',
+            storageMode === 'preview'
+              ? 'We could not read the local guest demo queue in this browser.'
+              : 'We could not reach your alteration queue in Firestore. Your existing tickets are safe — retry loading to reconnect.',
         });
         setLoading(false);
       }
@@ -793,7 +795,7 @@ function DashboardInner() {
       active = false;
       unsubscribe();
     };
-  }, [activeShopId, reloadNonce]);
+  }, [activeShopId, reloadNonce, storageMode]);
 
   const handleRetryLoad = () => {
     setError(null);

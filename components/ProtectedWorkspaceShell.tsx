@@ -14,11 +14,15 @@ import { WorkspaceHeader } from './WorkspaceHeader';
 
 export function ProtectedWorkspaceShell({
   children,
+  variant = 'default',
 }: {
   children: React.ReactNode;
+  variant?: 'default' | 'focused';
 }) {
   const {
     status,
+    isGuest,
+    guestExitRedirect,
     firebaseUser,
     shop,
     shopSetupError,
@@ -28,8 +32,13 @@ export function ProtectedWorkspaceShell({
   } = useAuth();
   const router = useRouter();
 
-  const decision = resolveRouteAccess('protected', status);
-  const redirectTarget = decision.action === 'redirect' ? decision.to : null;
+  const decision = resolveRouteAccess('protected', status, '/dashboard', isGuest);
+  const redirectTarget =
+    guestExitRedirect && !isGuest && !firebaseUser
+      ? '/sign-in'
+      : decision.action === 'redirect'
+        ? decision.to
+        : null;
 
   useEffect(() => {
     if (redirectTarget) {
@@ -39,16 +48,20 @@ export function ProtectedWorkspaceShell({
 
   if (
     decision.action === 'loading' ||
-    (status === 'signed-in' && firebaseUser && !shop && !shopSetupError)
+    (!isGuest && status === 'signed-in' && firebaseUser && !shop && !shopSetupError)
   ) {
     return <AuthLoadingScreen label="Loading Before the Cut…" />;
   }
 
   if (decision.action === 'redirect') {
-    return <AuthLoadingScreen label="Returning to Before the Cut…" />;
+    return (
+      <AuthLoadingScreen
+        label={guestExitRedirect ? 'Returning to sign-in…' : 'Returning to Before the Cut…'}
+      />
+    );
   }
 
-  if (status === 'signed-in' && firebaseUser && !shop && shopSetupError) {
+  if (!isGuest && status === 'signed-in' && firebaseUser && !shop && shopSetupError) {
     return (
       <div className="min-h-screen flex flex-col bg-[var(--fx-cream)] text-[var(--fx-ink)]">
         <header className="border-b border-[var(--fx-ink-line)] bg-[var(--fx-cream)]">
@@ -134,6 +147,14 @@ export function ProtectedWorkspaceShell({
 
   if (!shop) {
     return <AuthLoadingScreen label="Loading Before the Cut…" />;
+  }
+
+  if (variant === 'focused') {
+    return (
+      <div className="h-dvh max-h-dvh overflow-hidden flex flex-col bg-[var(--fx-cream)] text-[var(--fx-ink)]">
+        <FirestoreErrorBoundary>{children}</FirestoreErrorBoundary>
+      </div>
+    );
   }
 
   return (

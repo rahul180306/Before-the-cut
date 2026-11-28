@@ -11,9 +11,9 @@ export function PublicRouteGate({
 }: {
   children: React.ReactNode;
 }) {
-  const { status } = useAuth();
+  const { status, isGuest } = useAuth();
   const router = useRouter();
-  const decision = resolveRouteAccess('landing', status);
+  const decision = resolveRouteAccess('landing', status, '/dashboard', isGuest);
   const redirectTarget = decision.action === 'redirect' ? decision.to : null;
 
   useEffect(() => {

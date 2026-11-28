@@ -27,6 +27,12 @@ import {
   updateShopProfile,
   type StorageMode,
 } from '@/lib/ticket-store';
+import {
+  clearGuestSessionFlag,
+  GUEST_DEMO_SHOP_ID,
+  isGuestSessionFlagSet,
+  setGuestSessionFlag,
+} from '@/lib/guest-session';
 import type { ShopProfile, SupportedLanguage } from '@/lib/types';
 
 export interface ShopSetupError {
@@ -37,6 +43,8 @@ export interface ShopSetupError {
 
 interface AuthContextValue {
   status: 'loading' | 'signed-out' | 'signed-in';
+  isGuest: boolean;
+  guestExitRedirect: boolean;
   storageMode: StorageMode;
   firebaseAvailable: boolean;
   firestoreOnline: boolean;
@@ -47,6 +55,8 @@ interface AuthContextValue {
   shopSetupError: ShopSetupError | null;
   retryingShopSetup: boolean;
   signInWithGoogle: () => Promise<boolean>;
+  enterGuestMode: () => Promise<boolean>;
+  exitGuestMode: () => void;
   retryShopSetup: () => Promise<boolean>;
   signOut: () => Promise<void>;
   saveShopDetails: (updates: {
@@ -100,12 +110,16 @@ function toSafeShopSetupError(err: unknown): ShopSetupError {
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const firebaseAvailable = isFirebaseConfigured();
 
-  const [status, setStatus] = useState<'loading' | 'signed-out' | 'signed-in'>(
+  const [firebaseStatus, setFirebaseStatus] = useState<'loading' | 'signed-out' | 'signed-in'>(
     firebaseAvailable ? 'loading' : 'signed-out'
   );
+  const [guestChecked, setGuestChecked] = useState<boolean>(false);
+  const [guestSession, setGuestSession] = useState<boolean>(false);
+  const [guestExitRedirect, setGuestExitRedirect] = useState<boolean>(false);
   const [firestoreOnline, setFirestoreOnline] = useState<boolean>(firebaseAvailable);
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
-  const [shop, setShop] = useState<ShopProfile | null>(null);
+  const [firebaseShop, setFirebaseShop] = useState<ShopProfile | null>(null);
+  const [guestShop, setGuestShop] = useState<ShopProfile | null>(null);
   const [authError, setAuthError] = useState<string | null>(null);
   const [shopSetupError, setShopSetupError] = useState<ShopSetupError | null>(null);
   const [retryingShopSetup, setRetryingShopSetup] = useState(false);
@@ -120,8 +134,44 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     };
   }, []);
 
+  // Hydrate isolated local guest demo flag immediately on mount without waiting for Firebase network
+  useEffect(() => {
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        const hasGuestFlag = isGuestSessionFlagSet();
+        if (hasGuestFlag && !activeUidRef.current) {
+          try {
+            const previewShop = await ensureShopProfile('preview', {
+              uid: GUEST_DEMO_SHOP_ID,
+            });
+            if (!cancelled && mountedRef.current && !activeUidRef.current) {
+              setGuestShop(previewShop);
+              setGuestSession(true);
+            }
+          } catch {
+            clearGuestSessionFlag();
+          }
+        }
+        if (!cancelled && mountedRef.current) {
+          setGuestChecked(true);
+        }
+      })();
+    }, 0);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, []);
+
   const initializeShopForUser = useCallback(async (user: User): Promise<boolean> => {
     activeUidRef.current = user.uid;
+    // Real Firebase account always takes precedence over any local guest demo flag
+    clearGuestSessionFlag();
+    setGuestSession(false);
+    setGuestShop(null);
+    setGuestExitRedirect(false);
     setFirebaseUser(user);
     setAuthError(null);
 
@@ -138,9 +188,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
 
       setFirebaseUser(user);
-      setShop(profile);
+      setFirebaseShop(profile);
       setShopSetupError(null);
-      setStatus('signed-in');
+      setFirebaseStatus('signed-in');
       return true;
     } catch (err) {
       if (!mountedRef.current || activeUidRef.current !== user.uid) {
@@ -149,9 +199,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
       // Keep the user signed in so they can retry shop setup without re-authenticating
       setFirebaseUser(user);
-      setShop(null);
+      setFirebaseShop(null);
       setShopSetupError(toSafeShopSetupError(err));
-      setStatus('signed-in');
+      setFirebaseStatus('signed-in');
       return false;
     }
   }, []);
@@ -176,9 +226,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       } else {
         activeUidRef.current = null;
         setFirebaseUser(null);
-        setShop(null);
+        setFirebaseShop(null);
         setShopSetupError(null);
-        setStatus('signed-out');
+        setFirebaseStatus('signed-out');
       }
     });
 
@@ -190,6 +240,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const signInWithGoogle = useCallback(async (): Promise<boolean> => {
     setAuthError(null);
     setShopSetupError(null);
+    setGuestExitRedirect(false);
     const services = getFirebaseServices();
     if (!services) {
       setAuthError('Firebase Authentication is not configured for this workspace.');
@@ -222,11 +273,42 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
   }, [initializeShopForUser]);
 
+  const enterGuestMode = useCallback(async (): Promise<boolean> => {
+    // Real signed-in Firebase account always takes precedence over guest mode
+    if (activeUidRef.current || firebaseUser) {
+      return false;
+    }
+
+    setGuestSessionFlag();
+    setGuestExitRedirect(false);
+    setAuthError(null);
+    const previewShop = await ensureShopProfile('preview', {
+      uid: GUEST_DEMO_SHOP_ID,
+    });
+    if (!mountedRef.current || activeUidRef.current) {
+      return false;
+    }
+    setGuestShop(previewShop);
+    setGuestSession(true);
+    setGuestChecked(true);
+    return true;
+  }, [firebaseUser]);
+
+  const exitGuestMode = useCallback((): void => {
+    // Clears ONLY the local guest-session flag and demo shop state; never signs out a Firebase user
+    clearGuestSessionFlag();
+    setGuestSession(false);
+    setGuestShop(null);
+    if (!activeUidRef.current && !firebaseUser) {
+      setGuestExitRedirect(true);
+    }
+  }, [firebaseUser]);
+
   const retryShopSetup = useCallback(async (): Promise<boolean> => {
     const services = getFirebaseServices();
     const currentUser = services?.auth.currentUser ?? firebaseUser;
     if (!currentUser) {
-      setStatus('signed-out');
+      setFirebaseStatus('signed-out');
       return false;
     }
 
@@ -253,13 +335,23 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     if (services && services.auth.currentUser) {
       await firebaseSignOut(services.auth);
     }
+    clearGuestSessionFlag();
     activeUidRef.current = null;
     setFirebaseUser(null);
-    setShop(null);
+    setFirebaseShop(null);
+    setGuestSession(false);
+    setGuestShop(null);
+    setGuestExitRedirect(false);
     setShopSetupError(null);
     setAuthError(null);
-    setStatus('signed-out');
+    setFirebaseStatus('signed-out');
   }, []);
+
+  const isGuest = !firebaseUser && firebaseStatus !== 'signed-in' && guestSession;
+  const storageMode: StorageMode = isGuest ? 'preview' : 'firebase';
+  const shop: ShopProfile | null = isGuest ? guestShop : firebaseShop;
+  const status: 'loading' | 'signed-out' | 'signed-in' =
+    !guestChecked && firebaseStatus !== 'signed-in' ? 'loading' : firebaseStatus;
 
   const saveShopDetails = useCallback(
     async (updates: {
@@ -272,17 +364,23 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (!shop) {
         throw new Error('No active shop session.');
       }
-      const updated = await updateShopProfile('firebase', shop.shopId, updates);
-      setShop(updated);
+      const updated = await updateShopProfile(storageMode, shop.shopId, updates);
+      if (storageMode === 'preview') {
+        setGuestShop(updated);
+      } else {
+        setFirebaseShop(updated);
+      }
       return updated;
     },
-    [shop]
+    [shop, storageMode]
   );
 
   const value = useMemo<AuthContextValue>(
     () => ({
       status,
-      storageMode: 'firebase',
+      isGuest,
+      guestExitRedirect,
+      storageMode,
       firebaseAvailable,
       firestoreOnline,
       liveVoiceAvailable: false,
@@ -292,12 +390,17 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       shopSetupError,
       retryingShopSetup,
       signInWithGoogle,
+      enterGuestMode,
+      exitGuestMode,
       retryShopSetup,
       signOut,
       saveShopDetails,
     }),
     [
       status,
+      isGuest,
+      guestExitRedirect,
+      storageMode,
       firebaseAvailable,
       firestoreOnline,
       firebaseUser,
@@ -306,6 +409,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       shopSetupError,
       retryingShopSetup,
       signInWithGoogle,
+      enterGuestMode,
+      exitGuestMode,
       retryShopSetup,
       signOut,
       saveShopDetails,

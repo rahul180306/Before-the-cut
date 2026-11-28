@@ -440,10 +440,52 @@ function normalizeUnitValue(rawUnit: string): string {
   return clamp(rawUnit, 32);
 }
 
+const UNICODE_FRACTION_CHARS = '¼½¾⅓⅔⅛⅜⅝⅞';
+
 function preserveExactFraction(measurement: string, combinedSource: string): string {
   const cleanMeasurement = clamp(measurement, 60);
 
-  // If the transcript explicitly states a fraction like 1/4, 3/4, 1/2, or "quarter",
+  // Preserve Unicode vulgar fractions spoken or typed verbatim (e.g., "9½", "9 ½", "1¼", "¾")
+  const unicodeFraction = combinedSource.match(
+    new RegExp(`(?:^|[^\\d])(\\d+\\s*[${UNICODE_FRACTION_CHARS}]|[${UNICODE_FRACTION_CHARS}])(?=$|\\s|["'.,;:-]|inch|in\\b|cm|mm|finger)`, 'i')
+  );
+  if (unicodeFraction?.[1]) {
+    const rawUnicode = unicodeFraction[1].replace(/\s+/g, '');
+    if (!cleanMeasurement) return rawUnicode;
+    const unicodeNumericMap: Record<string, number> = {
+      '¼': 0.25,
+      '½': 0.5,
+      '¾': 0.75,
+      '⅓': 1 / 3,
+      '⅔': 2 / 3,
+      '⅛': 0.125,
+      '⅜': 0.375,
+      '⅝': 0.625,
+      '⅞': 0.875,
+    };
+    const matchParts = rawUnicode.match(/^(\d*)([¼½¾⅓⅔⅛⅜⅝⅞])$/);
+    if (matchParts) {
+      const whole = matchParts[1] ? Number(matchParts[1]) : 0;
+      const expected = whole + (unicodeNumericMap[matchParts[2]] ?? 0);
+      const parsedClean = Number(cleanMeasurement.replace(/\s+/g, ''));
+      if (Number.isFinite(parsedClean) && Math.abs(parsedClean - expected) < 0.06) {
+        return rawUnicode;
+      }
+      const slashVariant =
+        matchParts[2] === '½'
+          ? `${whole ? `${whole} ` : ''}1/2`
+          : matchParts[2] === '¼'
+            ? `${whole ? `${whole} ` : ''}1/4`
+            : matchParts[2] === '¾'
+              ? `${whole ? `${whole} ` : ''}3/4`
+              : '';
+      if (slashVariant && cleanMeasurement.replace(/\s+/g, ' ') === slashVariant) {
+        return rawUnicode;
+      }
+    }
+  }
+
+  // If the transcript explicitly states a fraction like 1/4, 3/4, 1/2, 9 1/2, or "quarter",
   // ensure the model did not round it (e.g., turning 1/4 into 0.3 or 1/2 into 1).
   const explicitFraction = combinedSource.match(/\b(\d+\s+\d+\/\d+|\d+\/\d+)\b/);
   if (explicitFraction?.[1]) {
@@ -556,6 +598,14 @@ export function normalizeExtractedDraft(
       ambiguities,
       'Cutting method was not explicitly stated by the customer. Confirm whether to fold or cut before saving.'
     );
+  }
+
+  // Safety rule 1b: Preserve explicit garment detail preservation phrases (e.g., "keep the gold border")
+  const keepDetailMatch = combinedSource.match(
+    /\b(keep(?:\s+the)?\s+[a-z0-9\s-]{2,36}?(?:border|zari|embroidery|lace|piping|pleats?|collar|lining|work|design|pattern)(?:\s+intact)?)\b/i
+  );
+  if (keepDetailMatch?.[1]) {
+    addPreservedPhrase(keepDetailMatch[1].replace(/\s+/g, ' ').trim());
   }
 
   // Safety rule 2: Pickup deadline handling — never guess relative dates/times
@@ -766,3 +816,610 @@ export function mergeExtractionIntoDraft(
 
   return { nextDraft, appliedFields, conflicts };
 }
+
+// ---------------------------------------------------------------------------
+// Multi-turn voice intake, full-turn recalculation, and conflict attribution
+// ---------------------------------------------------------------------------
+
+export type DraftTurnSpeaker = 'customer' | 'owner';
+
+export interface TurnFieldSnapshot {
+  garment: string;
+  alteration: string;
+  measurement: string;
+  unit: string;
+  method: string;
+  pickupDeadline: string;
+  notes: string;
+  preservedPhrases: string[];
+}
+
+export interface DraftConversationTurn {
+  id: string;
+  speaker: DraftTurnSpeaker;
+  spokenLanguageCode: string;
+  originalText: string;
+  translatedText: string;
+  wasTranslated: boolean;
+  capturedAt: string;
+  translationPending?: boolean;
+  translationError?: string | null;
+  extractedSnapshot: TurnFieldSnapshot | null;
+}
+
+export interface CombinedTurnsTranscript {
+  text: string;
+  length: number;
+  exceedsLimit: boolean;
+  maxChars: number;
+}
+
+export interface CriticalConflictOption {
+  id: string;
+  value: string;
+  displayValue: string;
+  sourceLabel: string;
+  sourceQuote: string;
+  unitValue?: string;
+}
+
+export interface CriticalConflict {
+  id: string;
+  field: MergeFieldKey | 'instruction';
+  label: string;
+  kind: 'turn-conflict' | 'manual-conflict' | 'contradiction';
+  summary: string;
+  options: CriticalConflictOption[];
+}
+
+export function formatSpeakerLabel(speaker: DraftTurnSpeaker): string {
+  return speaker === 'owner' ? 'Tailor' : 'Customer';
+}
+
+export function createTurnSnapshotFromDraft(draft: ExtractedVoiceDraft): TurnFieldSnapshot {
+  return {
+    garment: draft.fields.garment.trim(),
+    alteration: draft.fields.alteration.trim(),
+    measurement: draft.fields.measurement.trim(),
+    unit: draft.fields.unit.trim(),
+    method: draft.fields.method.trim(),
+    pickupDeadline: draft.fields.pickupDeadline.trim(),
+    notes: draft.fields.notes.trim(),
+    preservedPhrases: [...draft.fields.preservedPhrases],
+  };
+}
+
+/**
+ * Formats all active turns into one conversation transcript WITHOUT silent truncation.
+ * Callers must check `exceedsLimit` before forwarding to `/api/voice/extract`.
+ */
+export function buildCombinedTurnsTranscript(
+  turns: readonly DraftConversationTurn[]
+): CombinedTurnsTranscript {
+  const lines = turns
+    .map((turn, index) => {
+      const workingText = (turn.translatedText || turn.originalText).trim();
+      if (!workingText) return '';
+      return `Turn ${index + 1} (${formatSpeakerLabel(turn.speaker)}): ${workingText}`;
+    })
+    .filter(Boolean);
+
+  const text = lines.join('\n');
+  return {
+    text,
+    length: text.length,
+    exceedsLimit: text.length > MAX_TRANSCRIPT_CHARS,
+    maxChars: MAX_TRANSCRIPT_CHARS,
+  };
+}
+
+function normalizeComparableToken(value: string): string {
+  return value
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, ' ');
+}
+
+function normalizeMeasurementKey(amount: string, unit: string): string {
+  const cleanAmount = amount
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .replace(/(\d)\s+([¼½¾⅓⅔⅛⅜⅝⅞])/g, '$1$2');
+  const cleanUnit = normalizeUnitValue(unit) || '';
+  return `${cleanAmount}::${cleanUnit}`;
+}
+
+function extractFallbackMeasurementFromText(
+  text: string
+): { measurement: string; unit: string } | null {
+  const clean = text.trim();
+  if (!clean) return null;
+  const match = clean.match(
+    new RegExp(
+      `(?:^|[^\\d])(\\d+\\s*[${UNICODE_FRACTION_CHARS}]|[${UNICODE_FRACTION_CHARS}]|\\d+\\s+\\d+\\/\\d+|\\d+\\/\\d+|\\d+(?:\\.\\d+)?)\\s*(inches|inch|in\\.?|cms?|centimet(?:er|re)s?|mm|millimet(?:er|re)s?|fingers?)\\b`,
+      'i'
+    )
+  );
+  if (!match?.[1]) return null;
+  const measurement = match[1].replace(/\s+/g, ' ').replace(/(\d)\s+([¼½¾⅓⅔⅛⅜⅝⅞])/g, '$1$2').trim();
+  const unit = normalizeUnitValue(match[2] || '');
+  return measurement ? { measurement, unit } : null;
+}
+
+function formatMeasurementDisplay(measurement: string, unit: string): string {
+  const m = measurement.trim();
+  const u = normalizeUnitValue(unit) || unit.trim();
+  if (!m) return '';
+  return u ? `${m} ${u}` : m;
+}
+
+/**
+ * Recalculates AI-suggested fields cleanly from the latest full-turn extraction
+ * while preserving all manually edited (`dirtyFields`) fields.
+ *
+ * Unlike incremental merging, any non-dirty field absent from `extracted` (or when
+ * `extracted === null` after deleting all turns) is reset to empty/default so a
+ * deleted turn can never leave stale measurements or instructions behind.
+ */
+export function recalculateDraftFromExtraction(
+  current: FormDraftState,
+  dirtyFields: ReadonlySet<MergeFieldKey>,
+  extracted: ExtractedVoiceDraft | null,
+  options: {
+    timezone?: string;
+    turns?: readonly DraftConversationTurn[];
+    manualPreservedPhrases?: ReadonlySet<string>;
+    removedPreservedPhrases?: ReadonlySet<string>;
+  } = {}
+): {
+  nextDraft: FormDraftState;
+  appliedFields: MergeFieldKey[];
+  manualConflicts: FieldConflict[];
+} {
+  const timezone = options.timezone || 'Asia/Kolkata';
+  const activeTurns = options.turns ?? [];
+  const manualPhrases = options.manualPreservedPhrases ?? new Set<string>();
+  const removedPhrases = options.removedPreservedPhrases ?? new Set<string>();
+
+  const nextDraft: FormDraftState = {
+    ...current,
+    preservedPhrases: [],
+  };
+  const appliedFields: MergeFieldKey[] = [];
+  const manualConflicts: FieldConflict[] = [];
+
+  const extractedPickupLocal = extracted?.fields.pickupDeadline
+    ? formatToShopDatetimeLocal(extracted.fields.pickupDeadline, timezone)
+    : '';
+
+  const currentUnitDisplay =
+    current.unit === 'custom' ? current.customUnit.trim() : current.unit;
+
+  const fieldDefs: Array<{
+    key: MergeFieldKey;
+    label: string;
+    currentVal: string;
+    extractedVal: string;
+    applyExtracted: () => void;
+    clearNonDirty: () => void;
+  }> = [
+    {
+      key: 'garment',
+      label: 'Garment',
+      currentVal: current.garment.trim(),
+      extractedVal: extracted?.fields.garment.trim() || '',
+      applyExtracted: () => {
+        nextDraft.garment = extracted?.fields.garment.trim() || '';
+      },
+      clearNonDirty: () => {
+        nextDraft.garment = '';
+      },
+    },
+    {
+      key: 'alteration',
+      label: 'Alteration',
+      currentVal: current.alteration.trim(),
+      extractedVal: extracted?.fields.alteration.trim() || '',
+      applyExtracted: () => {
+        nextDraft.alteration = extracted?.fields.alteration.trim() || '';
+      },
+      clearNonDirty: () => {
+        nextDraft.alteration = '';
+      },
+    },
+    {
+      key: 'amount',
+      label: 'Amount',
+      currentVal: current.amount.trim(),
+      extractedVal: extracted?.fields.measurement.trim() || '',
+      applyExtracted: () => {
+        nextDraft.amount = extracted?.fields.measurement.trim() || '';
+      },
+      clearNonDirty: () => {
+        nextDraft.amount = '';
+      },
+    },
+    {
+      key: 'unit',
+      label: 'Unit',
+      currentVal: currentUnitDisplay,
+      extractedVal: extracted?.fields.unit.trim() || '',
+      applyExtracted: () => {
+        const mapped = applyUnitToDraft(extracted?.fields.unit.trim() || '');
+        nextDraft.unit = mapped.unit;
+        nextDraft.customUnit = mapped.customUnit;
+      },
+      clearNonDirty: () => {
+        nextDraft.unit = 'inch';
+        nextDraft.customUnit = '';
+      },
+    },
+    {
+      key: 'method',
+      label: 'Method / finish',
+      currentVal: current.method.trim(),
+      extractedVal: extracted?.fields.method.trim() || '',
+      applyExtracted: () => {
+        nextDraft.method = extracted?.fields.method.trim() || '';
+      },
+      clearNonDirty: () => {
+        nextDraft.method = '';
+      },
+    },
+    {
+      key: 'pickupDeadline',
+      label: 'Pickup date and time',
+      currentVal: current.pickupDeadline.trim(),
+      extractedVal: extractedPickupLocal,
+      applyExtracted: () => {
+        nextDraft.pickupDeadline = extractedPickupLocal;
+      },
+      clearNonDirty: () => {
+        nextDraft.pickupDeadline = '';
+      },
+    },
+    {
+      key: 'notes',
+      label: 'Notes',
+      currentVal: current.notes.trim(),
+      extractedVal: extracted?.fields.notes.trim() || '',
+      applyExtracted: () => {
+        nextDraft.notes = extracted?.fields.notes.trim() || '';
+      },
+      clearNonDirty: () => {
+        nextDraft.notes = '';
+      },
+    },
+  ];
+
+  for (const def of fieldDefs) {
+    const isDirty = dirtyFields.has(def.key);
+
+    if (!isDirty) {
+      if (def.extractedVal) {
+        def.applyExtracted();
+        appliedFields.push(def.key);
+      } else {
+        def.clearNonDirty();
+      }
+      continue;
+    }
+
+    // Dirty field: always preserve manual value; flag conflict only if extraction suggests a different non-empty value
+    if (
+      def.extractedVal &&
+      def.currentVal &&
+      normalizeComparableToken(def.currentVal) !== normalizeComparableToken(def.extractedVal)
+    ) {
+      manualConflicts.push({
+        field: def.key,
+        label: def.label,
+        currentValue: def.currentVal,
+        extractedValue: def.extractedVal,
+      });
+    }
+  }
+
+  // Rebuild preserved phrases cleanly from active extraction + active turns + manual phrases (never stale deleted turns)
+  const seenPhrases = new Set<string>();
+  const addPhrase = (raw: string) => {
+    const clean = clamp(raw, 60);
+    if (!clean) return;
+    const lower = clean.toLowerCase();
+    if (removedPhrases.has(lower) || seenPhrases.has(lower)) return;
+    if (nextDraft.preservedPhrases.length < 10) {
+      seenPhrases.add(lower);
+      nextDraft.preservedPhrases.push(clean);
+    }
+  };
+
+  for (const phrase of extracted?.fields.preservedPhrases ?? []) {
+    addPhrase(phrase);
+  }
+  for (const turn of activeTurns) {
+    for (const phrase of turn.extractedSnapshot?.preservedPhrases ?? []) {
+      addPhrase(phrase);
+    }
+  }
+  for (const phrase of manualPhrases) {
+    addPhrase(phrase);
+  }
+
+  return { nextDraft, appliedFields, manualConflicts };
+}
+
+/**
+ * Detects critical conflicts across active turns, manual edits, and server contradictions,
+ * attaching explicit source-turn labels and quotes to every competing value.
+ */
+export function detectCriticalConflicts(params: {
+  turns: readonly DraftConversationTurn[];
+  extracted: ExtractedVoiceDraft | null;
+  manualConflicts: readonly FieldConflict[];
+  resolvedConflictIds?: ReadonlySet<string>;
+}): CriticalConflict[] {
+  const { turns, extracted, manualConflicts, resolvedConflictIds = new Set<string>() } = params;
+  const conflicts: CriticalConflict[] = [];
+
+  // 1. Cross-turn measurement conflicts (e.g., Turn 2 "10 inches" vs Turn 3 "9½ inches")
+  type MentionEntry = {
+    value: string;
+    unitValue: string;
+    displayValue: string;
+    key: string;
+    turnId: string;
+    sourceLabel: string;
+    sourceQuote: string;
+  };
+
+  const measurementMentions: MentionEntry[] = [];
+  turns.forEach((turn, idx) => {
+    const workingText = (turn.translatedText || turn.originalText).trim();
+    const snapMeasurement = turn.extractedSnapshot?.measurement?.trim() || '';
+    const snapUnit = turn.extractedSnapshot?.unit?.trim() || '';
+    const fallback = !snapMeasurement ? extractFallbackMeasurementFromText(workingText) : null;
+    const measurement = snapMeasurement || fallback?.measurement || '';
+    const unit = snapUnit || fallback?.unit || '';
+    if (!measurement) return;
+
+    const key = normalizeMeasurementKey(measurement, unit);
+    const displayValue = formatMeasurementDisplay(measurement, unit);
+    measurementMentions.push({
+      value: measurement,
+      unitValue: unit,
+      displayValue,
+      key,
+      turnId: turn.id,
+      sourceLabel: `Turn ${idx + 1} · ${formatSpeakerLabel(turn.speaker)}`,
+      sourceQuote: clamp(workingText, 120),
+    });
+  });
+
+  // Deduplicate by normalized key keeping the latest mention per distinct measurement value
+  const distinctMeasurements: MentionEntry[] = [];
+  for (const entry of measurementMentions) {
+    const existingIdx = distinctMeasurements.findIndex((item) => item.key === entry.key);
+    if (existingIdx >= 0) {
+      distinctMeasurements[existingIdx] = entry;
+    } else {
+      distinctMeasurements.push(entry);
+    }
+  }
+
+  if (distinctMeasurements.length >= 2) {
+    const id = `turn-conflict:amount:${distinctMeasurements
+      .map((m) => `${m.turnId}=${m.key}`)
+      .join('|')}`;
+    if (!resolvedConflictIds.has(id)) {
+      conflicts.push({
+        id,
+        field: 'amount',
+        label: 'Measurement conflict',
+        kind: 'turn-conflict',
+        summary: 'Multiple measurements were spoken across turns. Confirm the exact measurement before saving.',
+        options: distinctMeasurements.map((m, i) => ({
+          id: `${id}:opt-${i}`,
+          value: m.value,
+          unitValue: m.unitValue,
+          displayValue: m.displayValue,
+          sourceLabel: m.sourceLabel,
+          sourceQuote: m.sourceQuote,
+        })),
+      });
+    }
+  }
+
+  // 2. Cross-turn method, alteration, and garment conflicts from per-turn snapshots
+  const singleTextFields: Array<{
+    field: 'method' | 'alteration' | 'garment';
+    label: string;
+    summary: string;
+    pick: (snap: TurnFieldSnapshot) => string;
+  }> = [
+    {
+      field: 'method',
+      label: 'Method / finish conflict',
+      summary: 'Different finishing methods were mentioned across turns. Choose the approved method before cutting.',
+      pick: (s) => s.method,
+    },
+    {
+      field: 'alteration',
+      label: 'Alteration conflict',
+      summary: 'Different alterations were stated across turns. Confirm which instruction applies.',
+      pick: (s) => s.alteration,
+    },
+    {
+      field: 'garment',
+      label: 'Requested garment conflict',
+      summary: 'More than one garment was named across turns. Confirm the requested garment.',
+      pick: (s) => s.garment,
+    },
+  ];
+
+  for (const cfg of singleTextFields) {
+    const entries: Array<{
+      value: string;
+      key: string;
+      turnId: string;
+      sourceLabel: string;
+      sourceQuote: string;
+    }> = [];
+
+    turns.forEach((turn, idx) => {
+      const val = turn.extractedSnapshot ? cfg.pick(turn.extractedSnapshot).trim() : '';
+      if (!val) return;
+      const key = normalizeComparableToken(val);
+      const workingText = (turn.translatedText || turn.originalText).trim();
+      const existingIdx = entries.findIndex((e) => e.key === key);
+      const item = {
+        value: val,
+        key,
+        turnId: turn.id,
+        sourceLabel: `Turn ${idx + 1} · ${formatSpeakerLabel(turn.speaker)}`,
+        sourceQuote: clamp(workingText, 120),
+      };
+      if (existingIdx >= 0) {
+        entries[existingIdx] = item;
+      } else {
+        entries.push(item);
+      }
+    });
+
+    if (entries.length >= 2) {
+      const id = `turn-conflict:${cfg.field}:${entries
+        .map((e) => `${e.turnId}=${e.key}`)
+        .join('|')}`;
+      if (!resolvedConflictIds.has(id)) {
+        conflicts.push({
+          id,
+          field: cfg.field,
+          label: cfg.label,
+          kind: 'turn-conflict',
+          summary: cfg.summary,
+          options: entries.map((e, i) => ({
+            id: `${id}:opt-${i}`,
+            value: e.value,
+            displayValue: e.value,
+            sourceLabel: e.sourceLabel,
+            sourceQuote: e.sourceQuote,
+          })),
+        });
+      }
+    }
+  }
+
+  // 3. Manual-edit vs latest-turns conflicts (always surface both values with attribution)
+  for (const mc of manualConflicts) {
+    const id = `manual-conflict:${mc.field}:${normalizeComparableToken(mc.currentValue)}:${normalizeComparableToken(mc.extractedValue)}`;
+    if (resolvedConflictIds.has(id)) continue;
+
+    // Locate the most recent active turn mentioning the extracted value for source attribution
+    let matchedSourceLabel = turns.length > 0 ? `Latest turns (${turns.length})` : 'Extracted transcript';
+    let matchedQuote = '';
+    for (let i = turns.length - 1; i >= 0; i -= 1) {
+      const t = turns[i];
+      const text = (t.translatedText || t.originalText).trim();
+      if (
+        text.toLowerCase().includes(mc.extractedValue.toLowerCase()) ||
+        (mc.field === 'amount' &&
+          normalizeComparableToken(t.extractedSnapshot?.measurement || '') ===
+            normalizeComparableToken(mc.extractedValue))
+      ) {
+        matchedSourceLabel = `Turn ${i + 1} · ${formatSpeakerLabel(t.speaker)}`;
+        matchedQuote = clamp(text, 120);
+        break;
+      }
+    }
+
+    conflicts.push({
+      id,
+      field: mc.field,
+      label: `${mc.label} differs from manual edit`,
+      kind: 'manual-conflict',
+      summary: 'Your manual edit differs from the latest turns. Choose which value to keep.',
+      options: [
+        {
+          id: `${id}:manual`,
+          value: mc.currentValue,
+          displayValue: mc.currentValue,
+          sourceLabel: 'Your manual edit',
+          sourceQuote: 'Edited directly in the ticket form',
+        },
+        {
+          id: `${id}:extracted`,
+          value: mc.extractedValue,
+          displayValue: mc.extractedValue,
+          sourceLabel: matchedSourceLabel,
+          sourceQuote: matchedQuote || mc.extractedValue,
+        },
+      ],
+    });
+  }
+
+  // 4. Server-reported contradictions (e.g., "do not cut" vs "cut and hem")
+  const serverContradictions = Array.isArray(extracted?.contradictions)
+    ? extracted.contradictions
+    : [];
+  const hasTurnAmountConflict = conflicts.some((c) => c.field === 'amount');
+  const hasTurnMethodConflict = conflicts.some((c) => c.field === 'method');
+
+  serverContradictions.forEach((message, index) => {
+    const clean = clamp(message, 180);
+    if (!clean) return;
+    // Avoid duplicating a server message if the exact field conflict is already listed with turn options
+    if (hasTurnAmountConflict && /\b(measure|inch|cm|mm|length|amount)\b/i.test(clean)) {
+      return;
+    }
+    if (hasTurnMethodConflict && /\b(cut|fold|method|hem)\b/i.test(clean)) {
+      return;
+    }
+    const id = `contradiction:${index}:${normalizeComparableToken(clean)}`;
+    if (resolvedConflictIds.has(id)) return;
+
+    conflicts.push({
+      id,
+      field: 'instruction',
+      label: 'Conflicting instruction detected',
+      kind: 'contradiction',
+      summary: clean,
+      options: turns.slice(-2).map((t, offset) => {
+        const turnNum = Math.max(1, turns.length - Math.min(2, turns.length) + offset + 1);
+        const text = (t.translatedText || t.originalText).trim();
+        return {
+          id: `${id}:turn-${t.id}`,
+          value: text,
+          displayValue: clamp(text, 80),
+          sourceLabel: `Turn ${turnNum} · ${formatSpeakerLabel(t.speaker)}`,
+          sourceQuote: clamp(text, 120),
+        };
+      }),
+    });
+  });
+
+  return conflicts;
+}
+
+export function buildTurnsForPersistence(
+  turns: readonly DraftConversationTurn[],
+  ownerLanguage: SupportedLanguage
+): Array<{
+  speaker: 'owner' | 'customer';
+  sourceLanguage: SupportedLanguage;
+  targetLanguage: SupportedLanguage;
+  originalText: string;
+  translatedText: string;
+  createdAt?: string;
+}> {
+  return turns
+    .filter((turn) => turn.originalText.trim().length > 0)
+    .map((turn) => ({
+      speaker: turn.speaker,
+      sourceLanguage: mapBcp47ToFirestoreLanguage(turn.spokenLanguageCode, turn.originalText),
+      targetLanguage: ownerLanguage,
+      originalText: turn.originalText.trim(),
+      translatedText: (turn.translatedText || turn.originalText).trim(),
+      createdAt: turn.capturedAt,
+    }));
+}
+

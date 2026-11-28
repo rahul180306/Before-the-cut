@@ -16,7 +16,7 @@ import beforeTheCutLogo from '@/Before the Cut logo lockup.png';
 import { useAuth } from './AuthProvider';
 
 export function WorkspaceHeader() {
-  const { shop, signOut, saveShopDetails } = useAuth();
+  const { isGuest, shop, signOut, exitGuestMode, saveShopDetails } = useAuth();
   const pathname = usePathname();
 
   const [menuOpen, setMenuOpen] = useState(false);
@@ -81,6 +81,11 @@ export function WorkspaceHeader() {
     await signOut();
   };
 
+  const handleExitGuestMode = () => {
+    setMenuOpen(false);
+    exitGuestMode();
+  };
+
   if (!shop) return null;
 
   const isDashboard = pathname === '/dashboard';
@@ -114,13 +119,20 @@ export function WorkspaceHeader() {
               <p className="text-[14px] sm:text-[15px] font-bold leading-snug tracking-[-0.01em] text-[var(--fx-ink)] break-words line-clamp-2">
                 {shop.shopName}
               </p>
-              <p className="mt-0.5 font-mono text-[11px] sm:text-xs font-medium tabular-nums text-[var(--fx-ink-muted)] truncate">
-                {shop.shopCode}
-              </p>
+              <div className="mt-0.5 flex flex-wrap items-center gap-2">
+                <p className="font-mono text-[11px] sm:text-xs font-medium tabular-nums text-[var(--fx-ink-muted)] truncate">
+                  {shop.shopCode}
+                </p>
+                {isGuest && (
+                  <span className="inline-flex items-center rounded-[5px] border border-[var(--fx-ink)]/40 bg-[var(--fx-gold)]/55 px-1.5 py-0.5 text-[10px] font-extrabold uppercase tracking-[0.04em] text-[var(--fx-ink)]">
+                    Guest demo
+                  </span>
+                )}
+              </div>
             </div>
           </div>
 
-          {/* Right: Single Account menu holding owner details, shop edit, and Sign out */}
+          {/* Right: Single Account / Guest demo menu holding details, shop edit, and Sign out / Exit guest mode */}
           <div ref={menuRef} className="relative shrink-0">
             <button
               type="button"
@@ -130,7 +142,7 @@ export function WorkspaceHeader() {
               className="fx-focus inline-flex min-h-[44px] items-center gap-2 rounded-[8px] border border-[var(--fx-ink)]/30 bg-[var(--fx-cream-card)] px-3.5 py-2 text-sm font-semibold text-[var(--fx-ink)] whitespace-nowrap transition-colors duration-150 hover:border-[var(--fx-ink)] hover:bg-[var(--fx-lilac)]/35"
             >
               <UserIcon className="h-4 w-4 shrink-0 text-[var(--fx-ink-muted)]" aria-hidden="true" />
-              <span>Account</span>
+              <span>{isGuest ? 'Guest demo' : 'Account'}</span>
               <ChevronDown
                 className={`h-4 w-4 shrink-0 text-[var(--fx-ink-muted)] transition-transform duration-150 ${
                   menuOpen ? 'rotate-180' : ''
@@ -142,12 +154,12 @@ export function WorkspaceHeader() {
             {menuOpen && (
               <div
                 role="menu"
-                aria-label="Shop account menu"
+                aria-label={isGuest ? 'Guest demo menu' : 'Shop account menu'}
                 className="absolute right-0 mt-2 w-[min(19rem,calc(100vw-2rem))] rounded-[12px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-cream-card)] p-4 fx-editorial-shadow-sm"
               >
                 <div className="space-y-1 border-b border-[var(--fx-ink-line)] pb-3.5">
                   <p className="text-xs font-semibold text-[var(--fx-ink-muted)]">
-                    Signed-in account
+                    {isGuest ? 'Guest demo · Local browser only' : 'Signed-in account'}
                   </p>
                   <p className="text-sm font-bold text-[var(--fx-ink)] break-words">
                     {shop.ownerName}
@@ -180,20 +192,34 @@ export function WorkspaceHeader() {
                     className="fx-focus flex min-h-[44px] w-full items-center gap-2.5 rounded-[8px] px-3 py-2 text-left text-sm font-semibold text-[var(--fx-ink)] transition-colors duration-150 hover:bg-[var(--fx-cream)]"
                   >
                     <Pencil className="h-4 w-4 text-[var(--fx-ink-muted)]" aria-hidden="true" />
-                    <span>Edit shop &amp; owner details</span>
+                    <span>
+                      {isGuest ? 'Edit demo shop details (local)' : 'Edit shop & owner details'}
+                    </span>
                   </button>
 
                   <div className="my-1 border-t border-[var(--fx-ink-line)]" />
 
-                  <button
-                    role="menuitem"
-                    type="button"
-                    onClick={handleSignOut}
-                    className="fx-focus flex min-h-[44px] w-full items-center gap-2.5 rounded-[8px] px-3 py-2 text-left text-sm font-bold text-[var(--fx-ink)] transition-colors duration-150 hover:bg-[var(--fx-lilac)]/60"
-                  >
-                    <LogOut className="h-4 w-4" aria-hidden="true" />
-                    <span>Sign out</span>
-                  </button>
+                  {isGuest ? (
+                    <button
+                      role="menuitem"
+                      type="button"
+                      onClick={handleExitGuestMode}
+                      className="fx-focus flex min-h-[44px] w-full items-center gap-2.5 rounded-[8px] px-3 py-2 text-left text-sm font-bold text-[var(--fx-ink)] transition-colors duration-150 hover:bg-[var(--fx-lilac)]/60"
+                    >
+                      <LogOut className="h-4 w-4" aria-hidden="true" />
+                      <span>Exit guest mode</span>
+                    </button>
+                  ) : (
+                    <button
+                      role="menuitem"
+                      type="button"
+                      onClick={handleSignOut}
+                      className="fx-focus flex min-h-[44px] w-full items-center gap-2.5 rounded-[8px] px-3 py-2 text-left text-sm font-bold text-[var(--fx-ink)] transition-colors duration-150 hover:bg-[var(--fx-lilac)]/60"
+                    >
+                      <LogOut className="h-4 w-4" aria-hidden="true" />
+                      <span>Sign out</span>
+                    </button>
+                  )}
                 </div>
               </div>
             )}
@@ -214,7 +240,7 @@ export function WorkspaceHeader() {
                 id="edit-shop-title"
                 className="text-lg font-extrabold text-[var(--fx-ink)]"
               >
-                Shop profile
+                {isGuest ? 'Guest demo shop profile' : 'Shop profile'}
               </h2>
               <button
                 type="button"

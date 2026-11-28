@@ -60,7 +60,7 @@ function revisionStatusStyle(status: RevisionStatus): string {
 }
 
 function TicketDetailInner({ ticketId }: { ticketId: string }) {
-  const { shop } = useAuth();
+  const { shop, storageMode, isGuest } = useAuth();
 
   const [detail, setDetail] = useState<TicketDetail | null>(null);
   const [loading, setLoading] = useState(true);
@@ -104,7 +104,7 @@ function TicketDetailInner({ ticketId }: { ticketId: string }) {
       setLoadError(null);
 
       try {
-        const result = await getTicketDetail('firebase', shop.shopId, ticketId);
+        const result = await getTicketDetail(storageMode, shop.shopId, ticketId);
         if (!result) {
           setNotFound(true);
           setDetail(null);
@@ -117,14 +117,16 @@ function TicketDetailInner({ ticketId }: { ticketId: string }) {
         setLoadError(
           err instanceof Error
             ? err.message
-            : 'Unable to load this ticket from Firestore.'
+            : storageMode === 'preview'
+              ? 'Unable to load this demo ticket.'
+              : 'Unable to load this ticket from Firestore.'
         );
       } finally {
         setLoading(false);
         setActionBusy(null);
       }
     },
-    [shop, ticketId, populateCorrectionForm]
+    [shop, storageMode, ticketId, populateCorrectionForm]
   );
 
   const activeShopId = shop?.shopId ?? null;
@@ -133,7 +135,7 @@ function TicketDetailInner({ ticketId }: { ticketId: string }) {
     if (!activeShopId) return;
     let cancelled = false;
 
-    getTicketDetail('firebase', activeShopId, ticketId)
+    getTicketDetail(storageMode, activeShopId, ticketId)
       .then((result) => {
         if (cancelled) return;
         setLoadError(null);
@@ -151,7 +153,9 @@ function TicketDetailInner({ ticketId }: { ticketId: string }) {
         setLoadError(
           err instanceof Error
             ? err.message
-            : 'Unable to load this ticket from Firestore.'
+            : storageMode === 'preview'
+              ? 'Unable to load this demo ticket.'
+              : 'Unable to load this ticket from Firestore.'
         );
       })
       .finally(() => {
@@ -163,7 +167,7 @@ function TicketDetailInner({ ticketId }: { ticketId: string }) {
     return () => {
       cancelled = true;
     };
-  }, [activeShopId, ticketId, populateCorrectionForm]);
+  }, [activeShopId, storageMode, ticketId, populateCorrectionForm]);
 
   if (!shop) return null;
 
@@ -189,7 +193,9 @@ function TicketDetailInner({ ticketId }: { ticketId: string }) {
             Ticket not found
           </h1>
           <p className="mt-2 text-sm text-[var(--fx-ink-muted)]">
-            This ticket does not exist under your signed-in shop ({shop.shopCode}).
+            {isGuest
+              ? `This ticket does not exist in your local guest demo workspace (${shop.shopCode}).`
+              : `This ticket does not exist under your signed-in shop (${shop.shopCode}).`}
           </p>
           <Link
             href="/dashboard"
@@ -240,7 +246,7 @@ function TicketDetailInner({ ticketId }: { ticketId: string }) {
 
     try {
       const updated = await confirmTicketRevision(
-        'firebase',
+        storageMode,
         shop.shopId,
         ticket.ticketId,
         viewedRevisionNumber
@@ -255,7 +261,7 @@ function TicketDetailInner({ ticketId }: { ticketId: string }) {
         );
         // Reload fresh state so owner immediately sees previous + current instructions
         try {
-          const fresh = await getTicketDetail('firebase', shop.shopId, ticket.ticketId);
+          const fresh = await getTicketDetail(storageMode, shop.shopId, ticket.ticketId);
           if (fresh) {
             setDetail(fresh);
             populateCorrectionForm(fresh);
@@ -299,7 +305,7 @@ function TicketDetailInner({ ticketId }: { ticketId: string }) {
     const summary = `${fields.garment} · ${fields.alteration} · ${fields.measurement} ${fields.unit} · ${fields.method}`.trim();
 
     try {
-      const updated = await addTicketRevision('firebase', shop.shopId, ticket.ticketId, {
+      const updated = await addTicketRevision(storageMode, shop.shopId, ticket.ticketId, {
         ownerLanguage: 'en',
         customerLanguage: 'en',
         spokenLanguage: 'en',
@@ -330,8 +336,8 @@ function TicketDetailInner({ ticketId }: { ticketId: string }) {
     setActionSuccess(null);
 
     try {
-      await markTicketCompleted('firebase', shop.shopId, ticket.ticketId);
-      const fresh = await getTicketDetail('firebase', shop.shopId, ticket.ticketId);
+      await markTicketCompleted(storageMode, shop.shopId, ticket.ticketId);
+      const fresh = await getTicketDetail(storageMode, shop.shopId, ticket.ticketId);
       if (fresh) {
         setDetail(fresh);
         populateCorrectionForm(fresh);

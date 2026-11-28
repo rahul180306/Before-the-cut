@@ -19,12 +19,12 @@ import { resolveRouteAccess, safeWorkspaceNextPath } from '@/lib/route-guards';
 import { AuthLoadingScreen } from './AuthLoadingScreen';
 import { useAuth } from './AuthProvider';
 import { TailorShears } from './signin/TailorShears';
-import { GoogleMark } from './signin/GoogleMark';
 import { CutLineFrame, SignInDecor, TapeStrip, TicketPreview, VoiceBubble } from './signin/SignInExtras';
 
 function SignInInner() {
   const {
     status,
+    isGuest,
     firebaseAvailable,
     firebaseUser,
     shop,
@@ -32,6 +32,7 @@ function SignInInner() {
     shopSetupError,
     retryingShopSetup,
     signInWithGoogle,
+    enterGuestMode,
     retryShopSetup,
     signOut,
   } = useAuth();
@@ -40,8 +41,9 @@ function SignInInner() {
   const nextPath = safeWorkspaceNextPath(searchParams.get('next'));
 
   const [signingIn, setSigningIn] = useState(false);
+  const [enteringGuest, setEnteringGuest] = useState(false);
 
-  const decision = resolveRouteAccess('sign-in', status, nextPath);
+  const decision = resolveRouteAccess('sign-in', status, nextPath, isGuest);
   const redirectTarget = decision.action === 'redirect' ? decision.to : null;
 
   useEffect(() => {
@@ -54,6 +56,16 @@ function SignInInner() {
     setSigningIn(true);
     await signInWithGoogle();
     setSigningIn(false);
+  };
+
+  const handleContinueAsGuest = async () => {
+    setEnteringGuest(true);
+    const entered = await enterGuestMode();
+    if (entered) {
+      router.replace(nextPath);
+    } else {
+      setEnteringGuest(false);
+    }
   };
 
   const handleRetrySetup = async () => {
@@ -194,18 +206,17 @@ function SignInInner() {
                     Use your Google account to access your protected dashboard.
                   </p>
 
-                  <div className="mt-6 space-y-3.5">
+                  <div className="mt-6 space-y-3">
                     <button
                       type="button"
-                      disabled={!firebaseAvailable || signingIn || status === 'loading' || isSignedInNeedsSetup}
+                      disabled={!firebaseAvailable || signingIn || enteringGuest || status === 'loading' || isSignedInNeedsSetup}
                       onClick={handleGoogleSignIn}
-                      className="fx-focus relative flex w-full items-center justify-center gap-2.5 rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-ink)] px-5 py-3.5 text-[15px] font-bold text-[var(--fx-cream)] transition-all hover:-translate-y-0.5 hover:bg-[#2A2724] hover:shadow-[3px_3px_0_0_var(--fx-gold)] disabled:opacity-55"
+                      className="fx-focus flex w-full items-center justify-center gap-2.5 rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-ink)] px-5 py-3.5 text-[15px] font-bold text-[var(--fx-cream)] transition-all hover:-translate-y-0.5 hover:bg-[#2A2724] hover:shadow-[3px_3px_0_0_var(--fx-gold)] disabled:opacity-55"
                     >
-                      <GoogleMark className="absolute left-3.5 top-1/2 h-[23px] w-[23px] -translate-y-1/2" />
                       {signingIn || status === 'loading' || isSignedInNeedsSetup ? (
                         <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
                       ) : (
-                        <TailorShears className="h-6 w-[4.25rem] text-[var(--fx-gold)]" />
+                        <TailorShears className="h-6 w-[4.5rem] text-[var(--fx-gold)]" />
                       )}
                       <span>
                         {signingIn || isSignedInNeedsSetup
@@ -215,6 +226,23 @@ function SignInInner() {
                             : 'Continue with Google'}
                       </span>
                     </button>
+
+                    <div className="space-y-1.5">
+                      <button
+                        type="button"
+                        disabled={enteringGuest || signingIn}
+                        onClick={() => void handleContinueAsGuest()}
+                        className="fx-focus flex min-h-[46px] w-full items-center justify-center gap-2 rounded-[8px] border-[1.5px] border-[var(--fx-ink)]/45 bg-white px-5 py-3 text-[15px] font-bold text-[var(--fx-ink)] transition-colors duration-150 hover:border-[var(--fx-ink)] hover:bg-[var(--fx-lilac)]/35 disabled:opacity-55"
+                      >
+                        {enteringGuest && (
+                          <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                        )}
+                        <span>{enteringGuest ? 'Opening guest demo...' : 'Continue as guest'}</span>
+                      </button>
+                      <p className="text-center text-xs text-[var(--fx-ink-muted)]">
+                        Explore a demo workspace without an account.
+                      </p>
+                    </div>
 
                     {!firebaseAvailable && (
                       <p

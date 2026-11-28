@@ -15,35 +15,47 @@ export function safeWorkspaceNextPath(raw: string | null | undefined): string {
 }
 
 /**
- * Single source of truth for route access based on Firebase auth status.
+ * Single source of truth for route access based on Firebase auth status and an
+ * optional isolated local guest demo session.
  * Guarantees:
- * - While auth is resolving ('loading'), every route shows a neutral loading screen (no flash).
+ * - Real Firebase 'signed-in' status always takes precedence over guest mode.
+ * - An active local guest session immediately allows protected routes (even if
+ *   Firebase auth is still loading or unavailable) and redirects '/sign-in' to nextPath.
+ * - While auth is resolving ('loading') with no active guest session, every route
+ *   shows a neutral loading screen (no flash).
+ * - Signed-out visitors without a guest session on protected routes replace-navigate to '/'.
  * - Signed-in visitors on '/' or '/sign-in' replace-navigate to '/dashboard' (or safe nextPath).
- * - Signed-out visitors on protected routes replace-navigate to '/'.
- * - Signed-in visitors on protected routes stay on their current URL (even if shop setup needs retry).
  */
 export function resolveRouteAccess(
   routeKind: RouteKind,
   status: AuthRouteStatus,
-  nextPath = '/dashboard'
+  nextPath = '/dashboard',
+  isGuest = false
 ): RouteDecision {
+  if (status === 'signed-in') {
+    if (routeKind === 'landing') {
+      return { action: 'redirect', to: '/dashboard' };
+    }
+    if (routeKind === 'sign-in') {
+      return { action: 'redirect', to: safeWorkspaceNextPath(nextPath) };
+    }
+    return { action: 'render' };
+  }
+
+  if (isGuest) {
+    if (routeKind === 'sign-in') {
+      return { action: 'redirect', to: safeWorkspaceNextPath(nextPath) };
+    }
+    return { action: 'render' };
+  }
+
   if (status === 'loading') {
     return { action: 'loading' };
   }
 
-  if (routeKind === 'landing') {
-    return status === 'signed-in'
-      ? { action: 'redirect', to: '/dashboard' }
-      : { action: 'render' };
+  if (routeKind === 'landing' || routeKind === 'sign-in') {
+    return { action: 'render' };
   }
 
-  if (routeKind === 'sign-in') {
-    return status === 'signed-in'
-      ? { action: 'redirect', to: safeWorkspaceNextPath(nextPath) }
-      : { action: 'render' };
-  }
-
-  return status === 'signed-out'
-    ? { action: 'redirect', to: '/' }
-    : { action: 'render' };
+  return { action: 'redirect', to: '/' };
 }
