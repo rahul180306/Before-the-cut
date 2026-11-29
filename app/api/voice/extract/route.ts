@@ -1,13 +1,11 @@
 import { NextResponse } from 'next/server';
 import { ServerAuthError, verifyRequestAuth } from '@/lib/server-auth';
+import { SarvamConfigError, SarvamUpstreamError } from '@/lib/sarvam-server';
 import {
-  extractAlterationWithSarvam,
-  getSarvamApiKey,
-  SarvamConfigError,
-  SarvamUpstreamError,
-  shouldTranslateForOwner,
-  translateTextWithSarvam,
-} from '@/lib/sarvam-server';
+  extractTicketDraftWithFallback,
+  VoiceExtractConfigError,
+  VoiceExtractUpstreamError,
+} from '@/lib/voice-extract-server';
 import {
   isValidOwnerLanguage,
   isValidSttLanguageCode,
@@ -59,7 +57,7 @@ export async function POST(req: Request) {
       body = (await req.json()) as ExtractRequestBody;
     } catch {
       return NextResponse.json(
-        { error: 'Invalid JSON request body.' },
+        { error: 'Invalid JSON request body.', code: 'INVALID_INPUT' },
         { status: 400, headers: NO_STORE_HEADERS }
       );
     }
@@ -67,7 +65,7 @@ export async function POST(req: Request) {
     const validatedTranscript = validateTranscriptInput(body?.transcript);
     if (!validatedTranscript.ok) {
       return NextResponse.json(
-        { error: validatedTranscript.error },
+        { error: validatedTranscript.error, code: 'INVALID_INPUT' },
         { status: 400, headers: NO_STORE_HEADERS }
       );
     }
@@ -87,49 +85,10 @@ export async function POST(req: Request) {
     const timezone = normalizeTimezone(body?.timezone);
     const capturedAt = normalizeCapturedAt(body?.capturedAt);
 
-    // Verify server key is configured before issuing Sarvam calls
-    getSarvamApiKey();
-
-    let translatedText = validatedTranscript.transcript;
-    let resolvedSpokenCode: string = spokenLanguageCode;
-    let wasTranslated = false;
-
-    if (
-      shouldTranslateForOwner({
-        transcript: validatedTranscript.transcript,
-        spokenLanguageCode,
-        ownerLanguage,
-      })
-    ) {
-      try {
-        const translation = await translateTextWithSarvam({
-          text: validatedTranscript.transcript,
-          sourceLanguageCode: spokenLanguageCode,
-          targetOwnerLanguage: ownerLanguage,
-        });
-        translatedText = translation.translatedText;
-        if (translation.sourceLanguageCode) {
-          resolvedSpokenCode = translation.sourceLanguageCode;
-        }
-        wasTranslated =
-          translatedText.trim().toLowerCase() !==
-          validatedTranscript.transcript.trim().toLowerCase();
-      } catch (err) {
-        if (err instanceof SarvamConfigError) {
-          throw err;
-        }
-        // Keep verbatim original transcript if translation step fails transiently
-        translatedText = validatedTranscript.transcript;
-        wasTranslated = false;
-      }
-    }
-
-    const extracted = await extractAlterationWithSarvam({
-      originalTranscript: validatedTranscript.transcript,
-      translatedText,
-      spokenLanguageCode: resolvedSpokenCode,
+    const extracted = await extractTicketDraftWithFallback({
+      transcript: validatedTranscript.transcript,
+      spokenLanguageCode,
       ownerLanguage,
-      wasTranslated,
       timezone,
       capturedAt,
     });
@@ -138,24 +97,27 @@ export async function POST(req: Request) {
   } catch (err) {
     if (err instanceof ServerAuthError) {
       return NextResponse.json(
-        { error: err.message },
+        { error: err.message, code: 'AUTH_REQUIRED' },
         { status: err.status, headers: NO_STORE_HEADERS }
       );
     }
-    if (err instanceof SarvamConfigError) {
+    if (err instanceof VoiceExtractConfigError || err instanceof SarvamConfigError) {
       return NextResponse.json(
-        { error: err.message, code: 'SARVAM_NOT_CONFIGURED' },
+        { error: err.message, code: 'VOICE_NOT_CONFIGURED' },
         { status: err.status, headers: NO_STORE_HEADERS }
       );
     }
-    if (err instanceof SarvamUpstreamError) {
+    if (err instanceof VoiceExtractUpstreamError || err instanceof SarvamUpstreamError) {
       return NextResponse.json(
-        { error: err.message },
+        { error: err.message, code: err.code },
         { status: err.status, headers: NO_STORE_HEADERS }
       );
     }
     return NextResponse.json(
-      { error: 'Could not extract ticket details right now. Please complete the form manually.' },
+      {
+        error: 'Could not extract ticket details right now. Please complete the form manually.',
+        code: 'EXTRACT_UPSTREAM_ERROR',
+      },
       { status: 500, headers: NO_STORE_HEADERS }
     );
   }

@@ -5,18 +5,33 @@ import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import {
   ChevronDown,
+  CloudUpload,
   LayoutDashboard,
+  Loader2,
+  LogIn,
   LogOut,
   Pencil,
   User as UserIcon,
   X,
 } from 'lucide-react';
+import { useRouter } from 'next/navigation';
 const beforeTheCutLogo = '/before-the-cut-logo.png';
 import { useAuth } from '@/components/AuthProvider';
+import { getGuestImportInventory } from '@/lib/ticket-store';
 
 export function WorkspaceHeader() {
-  const { isGuest, shop, signOut, exitGuestMode, saveShopDetails } = useAuth();
+  const {
+    isGuest,
+    firebaseUser,
+    shop,
+    signingInWithGoogle,
+    signInFromGuestToKeepTickets,
+    signOut,
+    exitGuestMode,
+    saveShopDetails,
+  } = useAuth();
   const pathname = usePathname();
+  const router = useRouter();
 
   const [menuOpen, setMenuOpen] = useState(false);
   const [editOpen, setEditOpen] = useState(false);
@@ -24,6 +39,7 @@ export function WorkspaceHeader() {
   const [ownerNameInput, setOwnerNameInput] = useState('');
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [pendingGuestImportCount, setPendingGuestImportCount] = useState(0);
   const menuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -85,6 +101,34 @@ export function WorkspaceHeader() {
     exitGuestMode();
   };
 
+  const handleSignInFromGuest = async () => {
+    setMenuOpen(false);
+    const ok = await signInFromGuestToKeepTickets();
+    if (ok && pathname !== '/dashboard') {
+      router.push('/dashboard');
+    }
+  };
+
+  const handleToggleMenu = () => {
+    const nextOpen = !menuOpen;
+    if (nextOpen && !isGuest && firebaseUser) {
+      const inv = getGuestImportInventory(firebaseUser.uid);
+      setPendingGuestImportCount(inv.eligible.length);
+    } else if (!nextOpen) {
+      setPendingGuestImportCount(0);
+    }
+    setMenuOpen(nextOpen);
+  };
+
+  const handleOpenImportReview = () => {
+    setMenuOpen(false);
+    if (pathname === '/dashboard') {
+      window.dispatchEvent(new CustomEvent('btc:open-guest-import'));
+    } else {
+      router.push('/dashboard?importGuest=1');
+    }
+  };
+
   if (!shop) return null;
 
   const isDashboard = pathname === '/dashboard';
@@ -131,7 +175,7 @@ export function WorkspaceHeader() {
               type="button"
               aria-expanded={menuOpen}
               aria-haspopup="menu"
-              onClick={() => setMenuOpen((prev) => !prev)}
+              onClick={handleToggleMenu}
               className="fx-focus inline-flex min-h-[44px] items-center gap-2 rounded-[8px] border border-[var(--fx-ink)]/30 bg-[var(--fx-cream-card)] px-3.5 py-2 text-sm font-semibold text-[var(--fx-ink)] whitespace-nowrap transition-colors duration-150 hover:border-[var(--fx-ink)] hover:bg-[var(--fx-lilac)]/35"
             >
               <UserIcon className="h-4 w-4 shrink-0 text-[var(--fx-ink-muted)]" aria-hidden="true" />
@@ -176,6 +220,37 @@ export function WorkspaceHeader() {
                       <LayoutDashboard className="h-4 w-4 text-[var(--fx-ink-muted)]" aria-hidden="true" />
                       <span>Tickets dashboard</span>
                     </Link>
+                  )}
+
+                  {isGuest && (
+                    <button
+                      role="menuitem"
+                      type="button"
+                      disabled={signingInWithGoogle}
+                      onClick={() => void handleSignInFromGuest()}
+                      className="fx-focus flex min-h-[44px] w-full items-center gap-2.5 rounded-[8px] bg-[var(--fx-ink)] px-3 py-2 text-left text-sm font-bold text-[var(--fx-cream)] transition-colors duration-150 hover:bg-[#2A2724] disabled:opacity-60"
+                    >
+                      {signingInWithGoogle ? (
+                        <Loader2 className="h-4 w-4 animate-spin text-[var(--fx-gold)]" aria-hidden="true" />
+                      ) : (
+                        <LogIn className="h-4 w-4 text-[var(--fx-gold)]" aria-hidden="true" />
+                      )}
+                      <span>Sign in to keep your tickets</span>
+                    </button>
+                  )}
+
+                  {!isGuest && pendingGuestImportCount > 0 && (
+                    <button
+                      role="menuitem"
+                      type="button"
+                      onClick={handleOpenImportReview}
+                      className="fx-focus flex min-h-[44px] w-full items-center gap-2.5 rounded-[8px] bg-[var(--fx-lilac)]/55 px-3 py-2 text-left text-sm font-bold text-[var(--fx-ink)] transition-colors duration-150 hover:bg-[var(--fx-lilac)]"
+                    >
+                      <CloudUpload className="h-4 w-4 text-[var(--fx-ink)]" aria-hidden="true" />
+                      <span>
+                        Import local guest tickets ({pendingGuestImportCount})
+                      </span>
+                    </button>
                   )}
 
                   <button

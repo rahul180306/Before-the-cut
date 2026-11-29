@@ -59,6 +59,8 @@ function ticketStatusStyle(status: TicketStatus): string {
       return 'border-[var(--fx-ink)] bg-[var(--fx-lilac)] text-[var(--fx-ink)]';
     case 'Completed':
       return 'border-[var(--fx-ink)]/40 bg-[#EAE6DC] text-[var(--fx-ink-muted)]';
+    case 'Cancelled':
+      return 'border-red-900/40 bg-[#FBE9E7] text-[#6E1E19]';
   }
 }
 

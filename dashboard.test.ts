@@ -108,6 +108,7 @@ test('empty shop fixture produces zero summary counts', () => {
     readyForWork: 0,
     draft: 0,
     completed: 0,
+    cancelled: 0,
   });
 });
 
@@ -118,6 +119,84 @@ test('populated queue summary counts Needs review, Due today (unfinished in shop
   assert.equal(summary.dueToday, 2); // BTC-0001 + BTC-0002 (BTC-0003 is Completed so excluded)
   assert.equal(summary.readyForWork, 2); // BTC-0002 + BTC-0004
   assert.equal(summary.completed, 1); // BTC-0003
+  assert.equal(summary.cancelled, 0);
+});
+
+test('cancelled orders are excluded from active counts, Due today, Past due, and default All queue, and appear in Cancelled filter', () => {
+  const cancelledOverdueTicket: TicketRecord = {
+    ...FIXTURE_READY_DUE_TODAY,
+    ticketId: 'tkt-fixture-0005',
+    ticketNumber: 'BTC-0005',
+    garment: 'Cancelled silk kurta',
+    status: 'Cancelled',
+    cancelledFromStatus: 'Ready for work',
+    cancelledAt: '2026-11-27T08:00:00.000Z',
+    cancelReason: 'Customer changed mind',
+    pickupDeadline: '2026-11-25T10:00:00.000Z', // Past due date — must NOT look overdue when Cancelled
+  };
+
+  const cancelledDueTodayTicket: TicketRecord = {
+    ...FIXTURE_REVISED_AWAITING_REVIEW,
+    ticketId: 'tkt-fixture-0006',
+    ticketNumber: 'BTC-0006',
+    garment: 'Cancelled velvet blouse',
+    status: 'Cancelled',
+    cancelledFromStatus: 'Awaiting confirmation',
+    cancelledAt: '2026-11-27T08:15:00.000Z',
+    pickupDeadline: '2026-11-27T12:00:00.000Z', // Today — must NOT count in Due today or Needs review
+  };
+
+  const queueWithCancelled = [
+    ...POPULATED_QUEUE,
+    cancelledOverdueTicket,
+    cancelledDueTodayTicket,
+  ];
+
+  const summary = computeDashboardSummary(queueWithCancelled, SHOP_TZ, FIXED_NOW);
+  assert.equal(summary.total, 4); // Still only 4 active/completed tickets
+  assert.equal(summary.needsReview, 1);
+  assert.equal(summary.dueToday, 2);
+  assert.equal(summary.readyForWork, 2);
+  assert.equal(summary.completed, 1);
+  assert.equal(summary.cancelled, 2);
+
+  // Cancelled tickets never look overdue or due today
+  const overdueMeta = getTicketDeadlineMeta(cancelledOverdueTicket, SHOP_TZ, FIXED_NOW);
+  assert.equal(overdueMeta.isOverdue, false);
+  assert.equal(overdueMeta.isDueToday, false);
+  assert.equal(overdueMeta.urgencyLabel, null);
+
+  const todayMeta = getTicketDeadlineMeta(cancelledDueTodayTicket, SHOP_TZ, FIXED_NOW);
+  assert.equal(todayMeta.isOverdue, false);
+  assert.equal(todayMeta.isDueToday, false);
+  assert.equal(todayMeta.urgencyLabel, null);
+
+  // Default All view & Due today view hide cancelled tickets
+  const allActive = filterDashboardTickets(queueWithCancelled, 'All', '', SHOP_TZ, FIXED_NOW);
+  assert.equal(
+    allActive.some((t) => t.status === 'Cancelled'),
+    false
+  );
+  assert.equal(allActive.length, 4);
+
+  const dueTodayRows = filterDashboardTickets(queueWithCancelled, 'Due today', '', SHOP_TZ, FIXED_NOW);
+  assert.deepEqual(
+    dueTodayRows.map((t) => t.ticketNumber),
+    ['BTC-0001', 'BTC-0002']
+  );
+
+  // Cancelled filter shows only cancelled tickets with accurate link and label
+  const cancelledRows = filterDashboardTickets(queueWithCancelled, 'Cancelled', '', SHOP_TZ, FIXED_NOW);
+  assert.deepEqual(
+    cancelledRows.map((t) => t.ticketNumber),
+    ['BTC-0005', 'BTC-0006']
+  );
+
+  const actionMeta = getTicketActionMeta(cancelledOverdueTicket);
+  assert.equal(actionMeta.label, 'Open ticket');
+  assert.equal(actionMeta.isChangedAwaitingReview, false);
+  assert.equal(actionMeta.revisionLabel, 'Cancelled · Rev 1');
+  assert.equal(actionMeta.href, '/tickets/tkt-fixture-0005');
 });
 
 test('shop timezone local date boundary handles IST vs UTC correctly for Due today', () => {

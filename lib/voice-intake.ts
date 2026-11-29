@@ -381,13 +381,13 @@ export function isExplicitUnambiguousPickup(
   return hasCalendarDate && hasClockTime;
 }
 
-function parseJsonObjectLoose(raw: unknown): Record<string, unknown> {
+export function parseStrictJsonObject(raw: unknown): Record<string, unknown> | null {
   if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
     return raw as Record<string, unknown>;
   }
-  if (typeof raw !== 'string') return {};
+  if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
-  if (!trimmed) return {};
+  if (!trimmed) return null;
   const cleaned = trimmed
     .replace(/^```(?:json)?\s*/i, '')
     .replace(/\s*```$/i, '')
@@ -398,7 +398,6 @@ function parseJsonObjectLoose(raw: unknown): Record<string, unknown> {
       return parsed as Record<string, unknown>;
     }
   } catch {
-    // Attempt to locate outermost JSON object if model wrapped prose around JSON
     const start = cleaned.indexOf('{');
     const end = cleaned.lastIndexOf('}');
     if (start >= 0 && end > start) {
@@ -408,11 +407,26 @@ function parseJsonObjectLoose(raw: unknown): Record<string, unknown> {
           return parsed as Record<string, unknown>;
         }
       } catch {
-        return {};
+        return null;
       }
     }
   }
-  return {};
+  return null;
+}
+
+function parseJsonObjectLoose(raw: unknown): Record<string, unknown> {
+  return parseStrictJsonObject(raw) ?? {};
+}
+
+export function cleanPreservedPhrase(raw: unknown): string {
+  return clamp(raw, 60)
+    .replace(/\s+/g, ' ')
+    .replace(/^[.,!?;:\s"'“”]+|[.,!?;:\s"'“”]+$/g, '')
+    .trim();
+}
+
+export function normalizePreservedPhraseKey(raw: string): string {
+  return cleanPreservedPhrase(raw).toLowerCase();
 }
 
 function uniqueStringList(values: unknown, maxItems: number, maxLen: number): string[] {
@@ -448,6 +462,216 @@ function normalizeUnitValue(rawUnit: string): string {
 }
 
 const UNICODE_FRACTION_CHARS = '¼½¾⅓⅔⅛⅜⅝⅞';
+
+const UNICODE_FRACTION_VALUES: Record<string, { numeric: number; slash: string }> = {
+  '¼': { numeric: 0.25, slash: '1/4' },
+  '½': { numeric: 0.5, slash: '1/2' },
+  '¾': { numeric: 0.75, slash: '3/4' },
+  '⅓': { numeric: 1 / 3, slash: '1/3' },
+  '⅔': { numeric: 2 / 3, slash: '2/3' },
+  '⅛': { numeric: 0.125, slash: '1/8' },
+  '⅜': { numeric: 0.375, slash: '3/8' },
+  '⅝': { numeric: 0.625, slash: '5/8' },
+  '⅞': { numeric: 0.875, slash: '7/8' },
+};
+
+const SPOKEN_NUMBER_WORDS: Record<string, number> = {
+  one: 1,
+  two: 2,
+  three: 3,
+  four: 4,
+  five: 5,
+  six: 6,
+  seven: 7,
+  eight: 8,
+  nine: 9,
+  ten: 10,
+  eleven: 11,
+  twelve: 12,
+};
+
+export interface ParsedComparableMeasurement {
+  numeric: number;
+  unit: string;
+  canonicalAmount: string;
+  hadEmbeddedUnit: boolean;
+}
+
+export function parseComparableMeasurement(
+  rawAmount: string,
+  rawUnit?: string
+): ParsedComparableMeasurement | null {
+  const trimmed = rawAmount
+    .trim()
+    .replace(/\s+/g, ' ')
+    .replace(/[.,!?;:]+$/g, '')
+    .trim();
+  if (!trimmed) return null;
+
+  let valuePart = trimmed;
+  let embeddedUnit = '';
+
+  const trailingQuoteUnit = valuePart.match(/^(.+?)\s*"$/);
+  if (trailingQuoteUnit?.[1]) {
+    valuePart = trailingQuoteUnit[1].trim();
+    embeddedUnit = 'inch';
+  } else {
+    const trailingUnitMatch = valuePart.match(
+      /^(.+?)(?:\s+of\s+an?|\s+an?|\s+)?\s*(inches|inch|in\.?|cms?|centimet(?:er|re)s?|mm|millimet(?:er|re)s?|fingers?)$/i
+    );
+    if (trailingUnitMatch?.[1] && trailingUnitMatch?.[2]) {
+      const candidateVal = trailingUnitMatch[1].trim();
+      const candidateUnit = normalizeUnitValue(trailingUnitMatch[2]);
+      if (candidateVal && candidateUnit) {
+        valuePart = candidateVal;
+        embeddedUnit = candidateUnit;
+      }
+    }
+  }
+
+  const explicitUnit = normalizeUnitValue(rawUnit || '');
+  if (embeddedUnit && explicitUnit && embeddedUnit !== explicitUnit) {
+    return null;
+  }
+  const resolvedUnit = embeddedUnit || explicitUnit;
+  const hadEmbeddedUnit = Boolean(embeddedUnit);
+
+  const normalizedVal = valuePart
+    .replace(/^(?:a|an)\s+/i, '')
+    .replace(/\s+of$/i, '')
+    .trim();
+  if (!normalizedVal) return null;
+
+  // 1. Unicode fraction or mixed Unicode fraction (e.g., "9½", "9 ½", "¼")
+  const unicodeMatch = normalizedVal.match(/^(\d*)\s*([¼½¾⅓⅔⅛⅜⅝⅞])$/);
+  if (unicodeMatch) {
+    const whole = unicodeMatch[1] ? Number(unicodeMatch[1]) : 0;
+    const sym = unicodeMatch[2] ?? '';
+    const frac = UNICODE_FRACTION_VALUES[sym];
+    if (frac && Number.isFinite(whole)) {
+      return {
+        numeric: whole + frac.numeric,
+        unit: resolvedUnit,
+        canonicalAmount: `${unicodeMatch[1] || ''}${sym}`,
+        hadEmbeddedUnit,
+      };
+    }
+  }
+
+  // 2. Mixed slash fraction (e.g., "9 1/2")
+  const mixedSlash = normalizedVal.match(/^(\d+)\s+(\d+)\s*\/\s*(\d+)$/);
+  if (mixedSlash) {
+    const whole = Number(mixedSlash[1]);
+    const num = Number(mixedSlash[2]);
+    const den = Number(mixedSlash[3]);
+    if (Number.isFinite(whole) && Number.isFinite(num) && Number.isFinite(den) && den > 0) {
+      return {
+        numeric: whole + num / den,
+        unit: resolvedUnit,
+        canonicalAmount: `${whole} ${num}/${den}`,
+        hadEmbeddedUnit,
+      };
+    }
+  }
+
+  // 3. Simple slash fraction (e.g., "1/4", "3/4")
+  const simpleSlash = normalizedVal.match(/^(\d+)\s*\/\s*(\d+)$/);
+  if (simpleSlash) {
+    const num = Number(simpleSlash[1]);
+    const den = Number(simpleSlash[2]);
+    if (Number.isFinite(num) && Number.isFinite(den) && den > 0) {
+      return {
+        numeric: num / den,
+        unit: resolvedUnit,
+        canonicalAmount: `${num}/${den}`,
+        hadEmbeddedUnit,
+      };
+    }
+  }
+
+  // 4. Plain integer or decimal (e.g., "0.25", "10", ".5")
+  if (/^(?:\d+(?:\.\d+)?|\.\d+)$/.test(normalizedVal)) {
+    const numeric = Number(normalizedVal);
+    if (Number.isFinite(numeric)) {
+      return {
+        numeric,
+        unit: resolvedUnit,
+        canonicalAmount: normalizedVal,
+        hadEmbeddedUnit,
+      };
+    }
+  }
+
+  // 5. Spoken English fractions and simple numbers
+  const lowerVal = normalizedVal.toLowerCase();
+  if (/^(?:one[- ])?quarter$/.test(lowerVal)) {
+    return { numeric: 0.25, unit: resolvedUnit, canonicalAmount: '1/4', hadEmbeddedUnit };
+  }
+  if (/^(?:one[- ])?half$/.test(lowerVal)) {
+    return { numeric: 0.5, unit: resolvedUnit, canonicalAmount: '1/2', hadEmbeddedUnit };
+  }
+  if (/^three[- ]quarters?$/.test(lowerVal)) {
+    return { numeric: 0.75, unit: resolvedUnit, canonicalAmount: '3/4', hadEmbeddedUnit };
+  }
+
+  const spokenMixed = lowerVal.match(
+    /^(\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s+and\s+(?:a\s+)?(quarter|half|three[- ]quarters?)$/
+  );
+  if (spokenMixed?.[1] && spokenMixed?.[2]) {
+    const whole =
+      SPOKEN_NUMBER_WORDS[spokenMixed[1]] ?? Number(spokenMixed[1]);
+    const fracWord = spokenMixed[2];
+    const fracNumeric = fracWord.startsWith('three')
+      ? 0.75
+      : fracWord === 'half'
+        ? 0.5
+        : 0.25;
+    const fracSlash = fracWord.startsWith('three')
+      ? '3/4'
+      : fracWord === 'half'
+        ? '1/2'
+        : '1/4';
+    if (Number.isFinite(whole)) {
+      return {
+        numeric: whole + fracNumeric,
+        unit: resolvedUnit,
+        canonicalAmount: `${whole} ${fracSlash}`,
+        hadEmbeddedUnit,
+      };
+    }
+  }
+
+  if (lowerVal in SPOKEN_NUMBER_WORDS) {
+    const num = SPOKEN_NUMBER_WORDS[lowerVal];
+    return { numeric: num, unit: resolvedUnit, canonicalAmount: String(num), hadEmbeddedUnit };
+  }
+
+  return null;
+}
+
+/**
+ * Compares two measurement + unit pairs for mathematical equivalence.
+ * Never equates different units (e.g., "1/4 cm" !== "1/4 inch").
+ */
+export function areMeasurementsEquivalent(
+  amountA: string,
+  unitA: string,
+  amountB: string,
+  unitB: string
+): boolean {
+  const parsedA = parseComparableMeasurement(amountA, unitA);
+  const parsedB = parseComparableMeasurement(amountB, unitB);
+  if (parsedA && parsedB) {
+    if (parsedA.unit !== parsedB.unit) {
+      return false;
+    }
+    return Math.abs(parsedA.numeric - parsedB.numeric) < 1e-6;
+  }
+  return (
+    normalizeComparableToken(amountA) === normalizeComparableToken(amountB) &&
+    normalizeUnitValue(unitA) === normalizeUnitValue(unitB)
+  );
+}
 
 function preserveExactFraction(measurement: string, combinedSource: string): string {
   const cleanMeasurement = clamp(measurement, 60);
@@ -508,15 +732,36 @@ function preserveExactFraction(measurement: string, combinedSource: string): str
     }
   }
 
-  if (/\bquarter(?:\s+of\s+an?)?\s+(?:inch|cm|mm)\b/i.test(combinedSource)) {
-    if (!cleanMeasurement || /^(0?\.25|0?\.3)$/i.test(cleanMeasurement)) {
+  if (/\bquarter(?:\s+of\s+an?)?\s+(?:inch|inches|cm|mm)\b/i.test(combinedSource)) {
+    if (
+      !cleanMeasurement ||
+      /^(?:0?\.25|0?\.3|(?:a\s+|one[- ])?quarter(?:\s+(?:of\s+an?\s+)?(?:inch|inches|cm|mm))?)$/i.test(
+        cleanMeasurement
+      )
+    ) {
       return '1/4';
     }
   }
 
-  if (/\bhalf(?:\s+an?)?\s+(?:inch|cm|mm)\b/i.test(combinedSource)) {
-    if (!cleanMeasurement || /^0?\.5$/i.test(cleanMeasurement)) {
+  if (/\bhalf(?:\s+an?)?\s+(?:inch|inches|cm|mm)\b/i.test(combinedSource)) {
+    if (
+      !cleanMeasurement ||
+      /^(?:0?\.5|(?:a\s+|one[- ])?half(?:\s+(?:an?\s+)?(?:inch|inches|cm|mm))?)$/i.test(
+        cleanMeasurement
+      )
+    ) {
       return '1/2';
+    }
+  }
+
+  if (/\bthree[- ]quarters?(?:\s+of\s+an?)?\s+(?:inch|inches|cm|mm)\b/i.test(combinedSource)) {
+    if (
+      !cleanMeasurement ||
+      /^(?:0?\.75|0?\.8|three[- ]quarters?(?:\s+(?:of\s+an?\s+)?(?:inch|inches|cm|mm))?)$/i.test(
+        cleanMeasurement
+      )
+    ) {
+      return '3/4';
     }
   }
 
@@ -549,24 +794,60 @@ export function normalizeExtractedDraft(
   const translatedText = clamp(params.translatedText || originalTranscript, MAX_TRANSCRIPT_CHARS);
   const combinedSource = `${originalTranscript}\n${translatedText}`;
 
-  const garment = clamp(data['garment'], 100);
-  const alteration = clamp(data['alteration'], 200);
-  const measurement = preserveExactFraction(clamp(data['measurement'], 60), combinedSource);
-  const unit = normalizeUnitValue(clamp(data['unit'], 32));
+  let garment = clamp(data['garment'], 100);
+  let alteration = clamp(data['alteration'], 200);
+  const rawMeasurement = clamp(data['measurement'], 60);
+  let measurement = preserveExactFraction(rawMeasurement, combinedSource);
+  let unit = normalizeUnitValue(clamp(data['unit'], 32));
   let method = clamp(data['method'], 140);
   let notes = clamp(data['notes'], 300);
 
-  const preservedPhrases = uniqueStringList(data['preservedPhrases'], 10, 60);
+  // Separate embedded units or spoken fraction words from measurement (e.g. "quarter inch" -> "1/4" + "inch")
+  const parsedRawMeasurement = rawMeasurement
+    ? parseComparableMeasurement(rawMeasurement, '')
+    : null;
+  if (!unit && parsedRawMeasurement?.hadEmbeddedUnit) {
+    unit = parsedRawMeasurement.unit;
+  }
+  if (measurement) {
+    const parsedMeasurement = parseComparableMeasurement(measurement, '');
+    if (parsedMeasurement) {
+      if (parsedMeasurement.hadEmbeddedUnit) {
+        if (!unit) {
+          unit = parsedMeasurement.unit;
+        }
+        if (parsedMeasurement.unit === unit) {
+          measurement = parsedMeasurement.canonicalAmount;
+        }
+      } else if (/^(?:(?:a|an|one)[- ]?)?(?:quarter|half|three[- ]quarters?)$/i.test(measurement)) {
+        measurement = parsedMeasurement.canonicalAmount;
+      }
+    }
+  }
+
+  const preservedPhrases: string[] = [];
   const ambiguities = uniqueStringList(data['ambiguities'], 8, 180);
   const contradictions = uniqueStringList(data['contradictions'], 8, 180);
 
   const addPreservedPhrase = (phrase: string) => {
-    const clean = clamp(phrase, 60);
+    const clean = cleanPreservedPhrase(phrase);
     if (!clean) return;
-    if (!preservedPhrases.some((p) => p.toLowerCase() === clean.toLowerCase()) && preservedPhrases.length < 10) {
+    const key = normalizePreservedPhraseKey(clean);
+    if (
+      !preservedPhrases.some((p) => normalizePreservedPhraseKey(p) === key) &&
+      preservedPhrases.length < 10
+    ) {
       preservedPhrases.push(clean);
     }
   };
+
+  if (Array.isArray(data['preservedPhrases'])) {
+    for (const item of data['preservedPhrases']) {
+      if (typeof item === 'string') {
+        addPreservedPhrase(item);
+      }
+    }
+  }
 
   const addUniqueMessage = (list: string[], message: string) => {
     const clean = clamp(message, 180);
@@ -574,6 +855,112 @@ export function normalizeExtractedDraft(
       list.push(clean);
     }
   };
+
+  const appendNoteIfMissing = (addition: string) => {
+    const cleanAdd = clamp(addition, 120);
+    if (!cleanAdd) return;
+    if (!notes.toLowerCase().includes(cleanAdd.toLowerCase())) {
+      notes = clamp(notes ? `${notes}; ${cleanAdd}` : cleanAdd, 300);
+    }
+  };
+
+  // Safety rule 0a: Reject vague placeholder garments ("new garment", "this garment", "this cloth", etc.)
+  if (isUnspecifiedGarmentValue(garment)) {
+    garment = '';
+  }
+
+  // Safety rule 0b: Distinguish source material from finished garment (e.g. "silk saree into a blouse" vs "Use this silk saree to make a new garment. Keep the gold border.")
+  const sourceIntoGarmentMatch = combinedSource.match(
+    /\b(?:use\s+(?:this\s+)?|turn\s+(?:this\s+)?|make\s+(?:this\s+)?|from\s+(?:this\s+)?)?([a-z][a-z\s-]{1,28}?\b(?:saree|sari|fabric|cloth|material))\s+(?:into|to\s+(?:make|stitch)\s+(?:a|an)?)\s*(?:a\s+|an\s+)?([a-z][a-z\s-]{1,28}?)(?=[.,;!\n]|$|\s+(?:and|with|but|keep|please|for|by)\b)/i
+  );
+  if (sourceIntoGarmentMatch?.[1] && sourceIntoGarmentMatch?.[2]) {
+    const sourceMaterial = sourceIntoGarmentMatch[1].replace(/\s+/g, ' ').trim();
+    const finishedTarget = sourceIntoGarmentMatch[2].replace(/\s+/g, ' ').trim();
+    // Always retain the source material phrase and note, even when the finished garment is not yet named
+    addPreservedPhrase(sourceMaterial);
+    appendNoteIfMissing(`Source material: ${sourceMaterial}`);
+
+    if (finishedTarget && !isUnspecifiedGarmentValue(finishedTarget)) {
+      if (!garment || garment.toLowerCase() === sourceMaterial.toLowerCase()) {
+        garment = capitalizeFirst(finishedTarget);
+      }
+      if (!alteration || isGenericPlaceholderAlteration(alteration)) {
+        alteration = clamp(`Stitch ${finishedTarget.toLowerCase()} from ${sourceMaterial.toLowerCase()}`, 200);
+      }
+    } else {
+      if (garment && (isUnspecifiedGarmentValue(garment) || garment.toLowerCase().includes(sourceMaterial.toLowerCase()))) {
+        garment = '';
+      }
+      if (isGenericPlaceholderAlteration(alteration)) {
+        alteration = '';
+      }
+    }
+  } else {
+    // Source-material-only statement ("Use this silk saree; keep the gold border") without a finished garment named
+    const sourceOnlyMatch = combinedSource.match(
+      /\buse\s+(?:this\s+)?([a-z][a-z\s-]{1,28}?\b(?:saree|sari|fabric|cloth|material))\b/i
+    );
+    if (sourceOnlyMatch?.[1]) {
+      const sourceMaterial = sourceOnlyMatch[1].replace(/\s+/g, ' ').trim();
+      addPreservedPhrase(sourceMaterial);
+      appendNoteIfMissing(`Source material: ${sourceMaterial}`);
+      const hasFinishedGarmentKeyword =
+        /\b(blouse|kurta|kurti|salwar|kameez|churidar|lehenga|skirt|dress|shirt|pant|pants|trouser|trousers|gown|frock|top|jacket|vest|petticoat|dupatta)\b/i.test(
+          combinedSource
+        );
+      if (
+        !hasFinishedGarmentKeyword &&
+        garment &&
+        garment.toLowerCase().includes(sourceMaterial.toLowerCase())
+      ) {
+        garment = '';
+      }
+    }
+  }
+
+  // Safety rule 0a-2: Do not accept a placeholder alteration like "Stitch new garment from silk saree" when garment is unknown
+  if (!garment && isGenericPlaceholderAlteration(alteration)) {
+    alteration = '';
+  }
+
+  // Safety rule 0c: Handle ambiguous relative-vs-final length ("40 cm short") while retaining clear width ("30 cm width")
+  const clearWidthMatch = combinedSource.match(
+    new RegExp(
+      `\\b(\\d+\\s*[${UNICODE_FRACTION_CHARS}]|\\d+\\s+\\d+\\/\\d+|\\d+\\/\\d+|\\d+(?:\\.\\d+)?)\\s*(cm|cms|inch|inches|in\\.?|mm|fingers?)\\s+(width|wide)\\b`,
+      'i'
+    )
+  );
+  if (clearWidthMatch?.[1] && clearWidthMatch?.[2]) {
+    const widthVal = clearWidthMatch[1].replace(/\s+/g, ' ').trim();
+    const widthUnit = normalizeUnitValue(clearWidthMatch[2]) || clearWidthMatch[2].trim();
+    const widthLabel = `${widthVal} ${widthUnit} width`;
+    addPreservedPhrase(widthLabel);
+    appendNoteIfMissing(widthLabel);
+  }
+
+  const ambiguousShortMatch = combinedSource.match(
+    new RegExp(
+      `\\b(\\d+\\s*[${UNICODE_FRACTION_CHARS}]|\\d+\\s+\\d+\\/\\d+|\\d+\\/\\d+|\\d+(?:\\.\\d+)?)\\s*(cm|cms|inch|inches|in\\.?|mm)\\s+short\\b`,
+      'i'
+    )
+  );
+  if (ambiguousShortMatch?.[1] && ambiguousShortMatch?.[2]) {
+    const shortVal = ambiguousShortMatch[1].replace(/\s+/g, ' ').trim();
+    const shortUnit = normalizeUnitValue(ambiguousShortMatch[2]) || ambiguousShortMatch[2].trim();
+    addUniqueMessage(
+      ambiguities,
+      `"${shortVal} ${shortUnit} short" is ambiguous — confirm whether the finished length should be ${shortVal} ${shortUnit} or shortened by ${shortVal} ${shortUnit}.`
+    );
+    // Do not treat the unclarified ambiguous "40 cm short" value as a confirmed measurement
+    if (
+      measurement &&
+      measurement.replace(/\s+/g, '').toLowerCase() === shortVal.replace(/\s+/g, '').toLowerCase() &&
+      (!unit || unit === shortUnit)
+    ) {
+      measurement = '';
+      unit = '';
+    }
+  }
 
   // Safety rule 1: Preserve non-cut constraints and NEVER infer a cut
   const nonCutSpoken = hasNonCutConstraint(combinedSource);
@@ -732,18 +1119,24 @@ export function mergeExtractionIntoDraft(
       key: 'garment',
       label: 'Garment',
       currentVal: current.garment.trim(),
-      extractedVal: extracted.fields.garment.trim(),
+      extractedVal: isUnspecifiedGarmentValue(extracted.fields.garment)
+        ? ''
+        : extracted.fields.garment.trim(),
       apply: () => {
-        nextDraft.garment = extracted.fields.garment;
+        nextDraft.garment = extracted.fields.garment.trim();
       },
     },
     {
       key: 'alteration',
       label: 'Alteration',
       currentVal: current.alteration.trim(),
-      extractedVal: extracted.fields.alteration.trim(),
+      extractedVal:
+        isUnspecifiedGarmentValue(extracted.fields.garment) &&
+        isGenericPlaceholderAlteration(extracted.fields.alteration)
+          ? ''
+          : extracted.fields.alteration.trim(),
       apply: () => {
-        nextDraft.alteration = extracted.fields.alteration;
+        nextDraft.alteration = extracted.fields.alteration.trim();
       },
     },
     {
@@ -799,26 +1192,52 @@ export function mergeExtractionIntoDraft(
     if (!item.extractedVal) continue;
     const isDirty = dirtyFields.has(item.key);
     const hasManualValue = item.currentVal.length > 0;
+    const isPlaceholderGarment =
+      item.key === 'garment' && hasManualValue && isUnspecifiedGarmentValue(item.currentVal);
 
-    if (!isDirty || !hasManualValue) {
+    if (!isDirty || !hasManualValue || isPlaceholderGarment) {
       item.apply();
       appliedFields.push(item.key);
-    } else if (item.currentVal.toLowerCase() !== item.extractedVal.toLowerCase()) {
-      conflicts.push({
-        field: item.key,
-        label: item.label,
-        currentValue: item.currentVal,
-        extractedValue: item.extractedVal,
-      });
+    } else {
+      const isEquivalent =
+        item.key === 'amount'
+          ? (() => {
+              const extractedUnit = extracted.fields.unit.trim();
+              const parsedExtracted = parseComparableMeasurement(item.extractedVal, extractedUnit);
+              const effectiveExtractedUnit =
+                extractedUnit || parsedExtracted?.hadEmbeddedUnit
+                  ? extractedUnit
+                  : currentUnitDisplay;
+              return areMeasurementsEquivalent(
+                item.currentVal,
+                currentUnitDisplay,
+                item.extractedVal,
+                effectiveExtractedUnit
+              );
+            })()
+          : item.key === 'unit'
+            ? normalizeUnitValue(item.currentVal) === normalizeUnitValue(item.extractedVal)
+            : item.currentVal.toLowerCase() === item.extractedVal.toLowerCase();
+
+      if (!isEquivalent) {
+        conflicts.push({
+          field: item.key,
+          label: item.label,
+          currentValue: item.currentVal,
+          extractedValue: item.extractedVal,
+        });
+      }
     }
   }
 
   // Merge critical preserved phrases without discarding manually added phrases
-  const seen = new Set(nextDraft.preservedPhrases.map((p) => p.toLowerCase()));
+  const seen = new Set(nextDraft.preservedPhrases.map((p) => normalizePreservedPhraseKey(p)));
   for (const phrase of extracted.fields.preservedPhrases) {
-    if (!seen.has(phrase.toLowerCase()) && nextDraft.preservedPhrases.length < 10) {
-      seen.add(phrase.toLowerCase());
-      nextDraft.preservedPhrases.push(phrase);
+    const clean = cleanPreservedPhrase(phrase);
+    const key = normalizePreservedPhraseKey(clean);
+    if (clean && !seen.has(key) && nextDraft.preservedPhrases.length < 10) {
+      seen.add(key);
+      nextDraft.preservedPhrases.push(clean);
     }
   }
 
@@ -853,6 +1272,7 @@ export interface DraftConversationTurn {
   translationPending?: boolean;
   translationError?: string | null;
   extractedSnapshot: TurnFieldSnapshot | null;
+  answeredField?: IntakeQuestionTarget;
 }
 
 export interface CombinedTurnsTranscript {
@@ -901,6 +1321,21 @@ export function createTurnSnapshotFromDraft(draft: ExtractedVoiceDraft): TurnFie
  * Formats all active turns into one conversation transcript WITHOUT silent truncation.
  * Callers must check `exceedsLimit` before forwarding to `/api/voice/extract`.
  */
+function formatAnsweredFieldTag(field: IntakeQuestionTarget | undefined): string {
+  switch (field) {
+    case 'garment':
+      return 'Garment';
+    case 'alteration':
+      return 'Alteration';
+    case 'amount':
+      return 'Amount';
+    case 'method':
+      return 'Method';
+    default:
+      return '';
+  }
+}
+
 export function buildCombinedTurnsTranscript(
   turns: readonly DraftConversationTurn[]
 ): CombinedTurnsTranscript {
@@ -908,7 +1343,11 @@ export function buildCombinedTurnsTranscript(
     .map((turn, index) => {
       const workingText = (turn.translatedText || turn.originalText).trim();
       if (!workingText) return '';
-      return `Turn ${index + 1} (${formatSpeakerLabel(turn.speaker)}): ${workingText}`;
+      const fieldTag = formatAnsweredFieldTag(turn.answeredField);
+      const speakerTag = fieldTag
+        ? `${formatSpeakerLabel(turn.speaker)} · ${fieldTag}`
+        : formatSpeakerLabel(turn.speaker);
+      return `Turn ${index + 1} (${speakerTag}): ${workingText}`;
     })
     .filter(Boolean);
 
@@ -929,6 +1368,10 @@ function normalizeComparableToken(value: string): string {
 }
 
 function normalizeMeasurementKey(amount: string, unit: string): string {
+  const parsed = parseComparableMeasurement(amount, unit);
+  if (parsed) {
+    return `${parsed.numeric}::${parsed.unit}`;
+  }
   const cleanAmount = amount
     .trim()
     .toLowerCase()
@@ -1004,6 +1447,15 @@ export function recalculateDraftFromExtraction(
   const currentUnitDisplay =
     current.unit === 'custom' ? current.customUnit.trim() : current.unit;
 
+  const sanitizedExtractedGarment = isUnspecifiedGarmentValue(extracted?.fields.garment || '')
+    ? ''
+    : extracted?.fields.garment.trim() || '';
+  const sanitizedExtractedAlteration =
+    !sanitizedExtractedGarment &&
+    isGenericPlaceholderAlteration(extracted?.fields.alteration || '')
+      ? ''
+      : extracted?.fields.alteration.trim() || '';
+
   const fieldDefs: Array<{
     key: MergeFieldKey;
     label: string;
@@ -1016,9 +1468,9 @@ export function recalculateDraftFromExtraction(
       key: 'garment',
       label: 'Garment',
       currentVal: current.garment.trim(),
-      extractedVal: extracted?.fields.garment.trim() || '',
+      extractedVal: sanitizedExtractedGarment,
       applyExtracted: () => {
-        nextDraft.garment = extracted?.fields.garment.trim() || '';
+        nextDraft.garment = sanitizedExtractedGarment;
       },
       clearNonDirty: () => {
         nextDraft.garment = '';
@@ -1028,9 +1480,9 @@ export function recalculateDraftFromExtraction(
       key: 'alteration',
       label: 'Alteration',
       currentVal: current.alteration.trim(),
-      extractedVal: extracted?.fields.alteration.trim() || '',
+      extractedVal: sanitizedExtractedAlteration,
       applyExtracted: () => {
-        nextDraft.alteration = extracted?.fields.alteration.trim() || '';
+        nextDraft.alteration = sanitizedExtractedAlteration;
       },
       clearNonDirty: () => {
         nextDraft.alteration = '';
@@ -1103,41 +1555,110 @@ export function recalculateDraftFromExtraction(
 
   for (const def of fieldDefs) {
     const isDirty = dirtyFields.has(def.key);
+    const isPlaceholderGarment =
+      def.key === 'garment' && Boolean(def.currentVal) && isUnspecifiedGarmentValue(def.currentVal);
+    const isPlaceholderAlteration =
+      def.key === 'alteration' &&
+      Boolean(def.currentVal) &&
+      isGenericPlaceholderAlteration(def.currentVal);
 
-    if (!isDirty) {
+    if (!isDirty || isPlaceholderGarment || isPlaceholderAlteration) {
       if (def.extractedVal) {
         def.applyExtracted();
         appliedFields.push(def.key);
-      } else {
+      } else if (!isDirty) {
         def.clearNonDirty();
       }
       continue;
     }
 
-    // Dirty field: always preserve manual value; flag conflict only if extraction suggests a different non-empty value
-    if (
-      def.extractedVal &&
-      def.currentVal &&
-      normalizeComparableToken(def.currentVal) !== normalizeComparableToken(def.extractedVal)
-    ) {
-      manualConflicts.push({
-        field: def.key,
-        label: def.label,
-        currentValue: def.currentVal,
-        extractedValue: def.extractedVal,
-      });
+    // Dirty field: always preserve manual value; flag conflict only if extraction suggests a meaningfully different non-empty value
+    if (def.extractedVal && def.currentVal) {
+      const isEquivalent =
+        def.key === 'amount'
+          ? (() => {
+              const extractedUnit = extracted?.fields.unit.trim() || '';
+              const parsedExtracted = parseComparableMeasurement(def.extractedVal, extractedUnit);
+              const effectiveExtractedUnit =
+                extractedUnit || parsedExtracted?.hadEmbeddedUnit
+                  ? extractedUnit
+                  : currentUnitDisplay;
+              return areMeasurementsEquivalent(
+                def.currentVal,
+                currentUnitDisplay,
+                def.extractedVal,
+                effectiveExtractedUnit
+              );
+            })()
+          : def.key === 'unit'
+            ? normalizeUnitValue(def.currentVal) === normalizeUnitValue(def.extractedVal)
+            : normalizeComparableToken(def.currentVal) === normalizeComparableToken(def.extractedVal);
+
+      if (!isEquivalent) {
+        manualConflicts.push({
+          field: def.key,
+          label: def.label,
+          currentValue: def.currentVal,
+          extractedValue: def.extractedVal,
+        });
+      }
+    }
+  }
+
+  // Retain active targeted follow-up answers for non-dirty fields if the extractor omitted them,
+  // without treating them as manual edits (so deleting that turn still clears the field cleanly).
+  if (activeTurns.length > 0) {
+    const extractedUnitTrimmed = extracted?.fields.unit.trim() || '';
+    for (const turn of activeTurns) {
+      if (!turn.answeredField || turn.answeredField === 'conflict') continue;
+      const turnText = (turn.translatedText || turn.originalText).trim();
+      if (!turnText) continue;
+      const replay = applyTargetedAnswerToDraft(nextDraft, turn.answeredField, turnText);
+      let replayedAmount = false;
+      for (const field of replay.updatedFields) {
+        if (dirtyFields.has(field)) continue;
+        if (field === 'garment' && !nextDraft.garment.trim() && replay.nextDraft.garment.trim()) {
+          nextDraft.garment = replay.nextDraft.garment;
+          appliedFields.push('garment');
+        } else if (
+          field === 'alteration' &&
+          !nextDraft.alteration.trim() &&
+          replay.nextDraft.alteration.trim()
+        ) {
+          nextDraft.alteration = replay.nextDraft.alteration;
+          appliedFields.push('alteration');
+        } else if (field === 'amount' && !nextDraft.amount.trim() && replay.nextDraft.amount.trim()) {
+          nextDraft.amount = replay.nextDraft.amount;
+          appliedFields.push('amount');
+          replayedAmount = true;
+        } else if (field === 'unit' && replayedAmount && !extractedUnitTrimmed) {
+          nextDraft.unit = replay.nextDraft.unit;
+          nextDraft.customUnit = replay.nextDraft.customUnit;
+          appliedFields.push('unit');
+        } else if (field === 'method' && !nextDraft.method.trim() && replay.nextDraft.method.trim()) {
+          nextDraft.method = replay.nextDraft.method;
+          appliedFields.push('method');
+        }
+      }
     }
   }
 
   // Rebuild preserved phrases cleanly from active extraction + active turns + manual phrases (never stale deleted turns)
+  const normalizedRemovedPhrases = new Set<string>();
+  for (const phrase of removedPhrases) {
+    const key = normalizePreservedPhraseKey(phrase);
+    if (key) normalizedRemovedPhrases.add(key);
+    normalizedRemovedPhrases.add(phrase.trim().toLowerCase());
+  }
+
   const seenPhrases = new Set<string>();
   const addPhrase = (raw: string) => {
-    const clean = clamp(raw, 60);
+    const clean = cleanPreservedPhrase(raw);
     if (!clean) return;
-    const lower = clean.toLowerCase();
-    if (removedPhrases.has(lower) || seenPhrases.has(lower)) return;
+    const key = normalizePreservedPhraseKey(clean);
+    if (normalizedRemovedPhrases.has(key) || seenPhrases.has(key)) return;
     if (nextDraft.preservedPhrases.length < 10) {
-      seenPhrases.add(lower);
+      seenPhrases.add(key);
       nextDraft.preservedPhrases.push(clean);
     }
   };
@@ -1431,4 +1952,581 @@ export function buildTurnsForPersistence(
       createdAt: turn.capturedAt,
     }));
 }
+
+// ---------------------------------------------------------------------------
+// Microphone & Voice API error classification (clear user-facing distinctions)
+// ---------------------------------------------------------------------------
+
+export type MicIssueKind =
+  | 'embedded-frame'
+  | 'permission-denied'
+  | 'no-device'
+  | 'device-busy'
+  | 'unsupported-browser';
+
+export interface MicIssueState {
+  kind: MicIssueKind;
+  title: string;
+  message: string;
+  canRetryMic: boolean;
+}
+
+export function classifyMicrophoneError(
+  err: unknown,
+  context: { isEmbeddedFrame: boolean; isSecureContext?: boolean }
+): MicIssueState {
+  const name = err instanceof Error ? err.name : '';
+  const rawMessage = err instanceof Error ? err.message.toLowerCase() : '';
+  const policyBlocked =
+    rawMessage.includes('permissions policy') ||
+    rawMessage.includes('feature policy') ||
+    rawMessage.includes('disallowed');
+
+  if (
+    name === 'NotAllowedError' ||
+    name === 'PermissionDeniedError' ||
+    name === 'SecurityError' ||
+    policyBlocked
+  ) {
+    if (context.isEmbeddedFrame || context.isSecureContext === false || policyBlocked) {
+      return {
+        kind: 'embedded-frame',
+        title: 'Microphone blocked by embedded preview frame',
+        message:
+          'This embedded preview frame blocked microphone access. Open Before the Cut directly in a standalone HTTPS browser tab to record live audio, or use Type instead / Paste or dictate right away.',
+        canRetryMic: true,
+      };
+    }
+    return {
+      kind: 'permission-denied',
+      title: 'Microphone permission was denied',
+      message:
+        'Microphone access was denied by this browser or device. Allow microphone permission in your browser site settings and tap Try mic again, or use Type instead / Paste or dictate right away.',
+      canRetryMic: true,
+    };
+  }
+
+  if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+    return {
+      kind: 'no-device',
+      title: 'No microphone found on this device',
+      message:
+        'No microphone input was detected on this device. Connect a microphone and try again, or switch to Type instead / Paste or dictate.',
+      canRetryMic: true,
+    };
+  }
+
+  if (name === 'NotReadableError' || name === 'TrackStartError') {
+    return {
+      kind: 'device-busy',
+      title: 'Microphone is busy in another app',
+      message:
+        'Your microphone is currently in use by another app or browser tab. Close the other app and tap Try mic again, or use Type instead.',
+      canRetryMic: true,
+    };
+  }
+
+  return {
+    kind: 'unsupported-browser',
+    title: 'In-browser recording is unavailable',
+    message:
+      'This browser context does not support in-browser audio recording. You can use Type instead or Paste / dictate wording right away.',
+    canRetryMic: false,
+  };
+}
+
+export type VoiceApiErrorKind =
+  | 'not-configured'
+  | 'auth'
+  | 'invalid-input'
+  | 'no-speech'
+  | 'temporary';
+
+export interface ClassifiedVoiceApiError {
+  kind: VoiceApiErrorKind;
+  status: number;
+  code: string;
+  message: string;
+  retryable: boolean;
+}
+
+export function classifyVoiceApiError(params: {
+  status: number;
+  code?: string | null;
+  serverError?: string | null;
+  phase: 'transcribe' | 'extract';
+}): ClassifiedVoiceApiError {
+  const status = params.status;
+  const code = (params.code || '').trim().toUpperCase();
+  const serverMessage = (params.serverError || '').trim();
+
+  if (status === 401 || status === 403 || code === 'AUTH_REQUIRED') {
+    return {
+      kind: 'auth',
+      status,
+      code: code || 'AUTH_REQUIRED',
+      message:
+        serverMessage ||
+        'Your shop sign-in session could not be verified. Sign in again to use live voice capture, or continue typing manually.',
+      retryable: false,
+    };
+  }
+
+  if (
+    status === 503 &&
+    (!code ||
+      code === 'TRANSCRIPTION_NOT_CONFIGURED' ||
+      code === 'VOICE_NOT_CONFIGURED' ||
+      code === 'SARVAM_NOT_CONFIGURED' ||
+      code.endsWith('_NOT_CONFIGURED'))
+  ) {
+    return {
+      kind: 'not-configured',
+      status,
+      code:
+        code ||
+        (params.phase === 'transcribe'
+          ? 'TRANSCRIPTION_NOT_CONFIGURED'
+          : 'VOICE_NOT_CONFIGURED'),
+      message:
+        serverMessage ||
+        (params.phase === 'transcribe'
+          ? 'Voice transcription is not configured yet on this server. Your microphone may still work once a voice provider key is configured — for now, use Type instead or Paste / dictate.'
+          : 'Automatic voice translation and ticket extraction are not configured yet on this server. Your transcript is preserved — you can review or type details manually.'),
+      retryable: false,
+    };
+  }
+
+  if (status === 422 || code === 'NO_SPEECH_DETECTED') {
+    return {
+      kind: 'no-speech',
+      status: status || 422,
+      code: code || 'NO_SPEECH_DETECTED',
+      message:
+        serverMessage ||
+        'No clear speech was detected in that clip. Try speaking closer to the mic or type below.',
+      retryable: true,
+    };
+  }
+
+  if (status === 400 || status === 415 || code === 'UNSUPPORTED_AUDIO_FORMAT' || code === 'INVALID_INPUT') {
+    return {
+      kind: 'invalid-input',
+      status,
+      code: code || 'INVALID_INPUT',
+      message:
+        serverMessage ||
+        (params.phase === 'transcribe'
+          ? 'This audio clip could not be processed. Try recording a brief clip or switch to Type instead.'
+          : 'The transcript could not be processed as submitted. Edit the text or fill the form manually.'),
+      retryable: false,
+    };
+  }
+
+  return {
+    kind: 'temporary',
+    status,
+    code: code || (status === 429 ? 'RATE_LIMITED' : status === 504 ? 'UPSTREAM_TIMEOUT' : 'UPSTREAM_ERROR'),
+    message:
+      serverMessage ||
+      (params.phase === 'transcribe'
+        ? 'Voice transcription had a temporary service error. Please try again or switch to Type instead.'
+        : 'Could not update ticket details right now due to a temporary service error. Your transcript is preserved — retry or edit manually.'),
+    retryable: true,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Blank draft factory, unspecified-garment check, and prioritized follow-up question
+// ---------------------------------------------------------------------------
+
+const UNSPECIFIED_GARMENT_VALUES = new Set([
+  'garment',
+  'garments',
+  'item',
+  'items',
+  'cloth',
+  'fabric',
+  'material',
+  'dress material',
+  'piece',
+  'piece of clothing',
+  'outfit',
+  'outfits',
+  'clothes',
+  'clothing',
+  'apparel',
+  'attire',
+  'wear',
+  'unspecified',
+  'unknown',
+  'not specified',
+  'n/a',
+  'none',
+]);
+
+// Matches generic garment/clothing/outfit placeholders (with optional determiners/generic adjectives)
+// plus generic dress placeholders ("new dress", "a new dress", "some dress", "dress material"),
+// while deliberately retaining actual standalone "dress" / "a dress" / "cotton dress" as a real garment.
+const GENERIC_GARMENT_PLACEHOLDER_PATTERN =
+  /^(?:(?:a|an|the|this|that|my|some|any|one|another)\s+)?(?:(?:new|custom|finished|stitched|tailored|altered|fresh|generic|unspecified|unknown)\s+)*(?:garments?|items?|cloth|fabric|material|pieces?(?:\s+of\s+clothing)?|outfits?|clothes|clothing|apparel|attire|wear)$/;
+
+const GENERIC_DRESS_PLACEHOLDER_PATTERN =
+  /^(?:(?:a|an|the|this|that|my|some|any|one|another)\s+)?(?:new|generic|unspecified|unknown|some|any|another)\s+dress$|^(?:(?:a|an|the|this|that|my)\s+)?dress\s+material$/;
+
+const GENERIC_PLACEHOLDER_ALTERATION_PATTERN =
+  /^(?:stitch|make|create|tailor|sew|turn(?:\s+into)?|convert(?:\s+into)?|alter|adjust)\s+(?:(?:a|an|the|this|that|my|some|any|one|another)\s+)?(?:(?:new|custom|finished|stitched|tailored|altered|fresh|generic|unspecified|unknown)\s+)*(?:garments?|items?|outfits?|clothes|clothing|pieces?(?:\s+of\s+clothing)?|new\s+dress)(?:\s+from\s+[a-z][a-z\s-]{1,40})?$/i;
+
+function capitalizeFirst(value: string): string {
+  const trimmed = value.trim();
+  if (!trimmed) return '';
+  return trimmed.charAt(0).toUpperCase() + trimmed.slice(1);
+}
+
+export function isUnspecifiedGarmentValue(raw: string): boolean {
+  const normalized = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[.,!?;:]+$/g, '')
+    .replace(/\s+/g, ' ');
+  if (!normalized) return true;
+  if (UNSPECIFIED_GARMENT_VALUES.has(normalized)) return true;
+  if (GENERIC_GARMENT_PLACEHOLDER_PATTERN.test(normalized)) return true;
+  if (GENERIC_DRESS_PLACEHOLDER_PATTERN.test(normalized)) return true;
+  return false;
+}
+
+export function isGenericPlaceholderAlteration(raw: string): boolean {
+  const normalized = raw
+    .trim()
+    .replace(/[.,!?;:]+$/g, '')
+    .replace(/\s+/g, ' ');
+  if (!normalized) return false;
+  return GENERIC_PLACEHOLDER_ALTERATION_PATTERN.test(normalized);
+}
+
+export function createBlankDraftState(): FormDraftState {
+  return {
+    customerReference: '',
+    garment: '',
+    alteration: '',
+    amount: '',
+    unit: 'inch',
+    customUnit: '',
+    method: '',
+    pickupDeadline: '',
+    notes: '',
+    preservedPhrases: [],
+  };
+}
+
+export type IntakeQuestionTarget =
+  | 'garment'
+  | 'alteration'
+  | 'amount'
+  | 'method'
+  | 'conflict';
+
+export interface IntakeFollowUpQuestion {
+  id: string;
+  targetField: IntakeQuestionTarget;
+  fieldLabel: string;
+  question: string;
+  placeholder: string;
+  quickHints: string[];
+  reason: 'missing' | 'ambiguous' | 'conflict';
+}
+
+/**
+ * Derives ONE prioritized conversational follow-up question purely from the
+ * validated effective draft state — zero extra LLM calls.
+ * Optional fields (pickup deadline, customer reference/contact) never block or prompt.
+ */
+export function deriveNextIntakeQuestion(params: {
+  draft: FormDraftState;
+  extracted: ExtractedVoiceDraft | null;
+  criticalConflicts: readonly CriticalConflict[];
+  turnsCount: number;
+  dirtyFields?: ReadonlySet<MergeFieldKey>;
+  ownerLanguage?: SupportedLanguage;
+}): IntakeFollowUpQuestion | null {
+  const { draft, extracted, criticalConflicts, turnsCount, dirtyFields, ownerLanguage = 'en' } =
+    params;
+  const isTamil = ownerLanguage === 'ta';
+  const hasAnySignal =
+    turnsCount > 0 ||
+    Boolean(
+      draft.garment.trim() ||
+        draft.alteration.trim() ||
+        draft.amount.trim() ||
+        draft.method.trim() ||
+        draft.notes.trim() ||
+        draft.preservedPhrases.length > 0
+    );
+
+  if (!hasAnySignal) {
+    return null;
+  }
+
+  // 1. Unresolved critical conflict takes highest priority
+  if (criticalConflicts.length > 0) {
+    const first = criticalConflicts[0];
+    return {
+      id: `q-conflict-${first.id}`,
+      targetField: 'conflict',
+      fieldLabel: first.label,
+      question: first.summary,
+      placeholder: isTamil
+        ? 'எந்த விவரத்தை வைத்துக்கொள்ள வேண்டும் என்று தெளிவுபடுத்தவும்'
+        : 'Clarify which detail to keep',
+      quickHints: first.options.slice(0, 3).map((opt) => opt.displayValue),
+      reason: 'conflict',
+    };
+  }
+
+  // 2. Missing or unspecified garment
+  if (!draft.garment.trim() || isUnspecifiedGarmentValue(draft.garment)) {
+    return {
+      id: 'q-missing-garment',
+      targetField: 'garment',
+      fieldLabel: 'Garment',
+      question: isTamil
+        ? 'எந்த உடையை தைக்க அல்லது மாற்ற வேண்டும்?'
+        : 'Which garment are we making or altering?',
+      placeholder: isTamil
+        ? 'எ.கா. பிளவுஸ், குர்தா, பேண்ட்'
+        : 'e.g. a blouse, silk kurta, trousers',
+      quickHints: ['Blouse', 'Kurta', 'Trousers'],
+      reason: 'missing',
+    };
+  }
+
+  // 3. Missing alteration / operation
+  if (!draft.alteration.trim()) {
+    return {
+      id: 'q-missing-alteration',
+      targetField: 'alteration',
+      fieldLabel: 'Alteration',
+      question: isTamil
+        ? `${draft.garment.trim()} — இதில் என்ன மாற்றம் செய்ய வேண்டும்?`
+        : `What change should we make to the ${draft.garment.trim().toLowerCase()}?`,
+      placeholder: isTamil
+        ? 'எ.கா. கை குறைக்க, இடுப்பு இறுக்க, பிளவுஸ் தைக்க'
+        : 'e.g. shorten sleeves, take in waist, stitch blouse',
+      quickHints: ['Shorten sleeves', 'Shorten hem', 'Take in waist'],
+      reason: 'missing',
+    };
+  }
+
+  // 4. Missing or ambiguous measurement / amount
+  const measurementAmbiguity = (extracted?.ambiguities ?? []).find((msg) =>
+    /\b(short|length|measure|cm|inch|mm|amount|ambiguous)\b/i.test(msg)
+  );
+  if (!draft.amount.trim()) {
+    return {
+      id: measurementAmbiguity ? 'q-ambiguous-amount' : 'q-missing-amount',
+      targetField: 'amount',
+      fieldLabel: 'Amount',
+      question: measurementAmbiguity
+        ? measurementAmbiguity
+        : isTamil
+          ? 'சரியான அளவு என்ன? (எ.கா. கால் இன்ச், 2 செ.மீ)'
+          : 'What exact measurement or amount should we use?',
+      placeholder: isTamil
+        ? 'எ.கா. கால் இன்ச், 9½ இன்ச், 2 செ.மீ'
+        : 'e.g. quarter inch, 9½ inches, 2 cm',
+      quickHints: ['1/4 inch', '1/2 inch', '1 inch'],
+      reason: measurementAmbiguity ? 'ambiguous' : 'missing',
+    };
+  }
+  if (measurementAmbiguity && !dirtyFields?.has('amount')) {
+    return {
+      id: 'q-ambiguous-amount',
+      targetField: 'amount',
+      fieldLabel: 'Amount',
+      question: measurementAmbiguity,
+      placeholder: isTamil
+        ? 'எ.கா. 2 செ.மீ குறைக்க, இறுதி நீளம் 40 செ.மீ'
+        : 'e.g. shorten by 2 cm, final length 40 cm',
+      quickHints: [],
+      reason: 'ambiguous',
+    };
+  }
+
+  // 5. Missing method / finish
+  if (!draft.method.trim()) {
+    return {
+      id: 'q-missing-method',
+      targetField: 'method',
+      fieldLabel: 'Method / finish',
+      question: isTamil
+        ? 'எப்படி முடிக்க வேண்டும் — மடித்து தைக்கவா, பிளைண்ட் ஹெம்மா அல்லது வெட்டவா?'
+        : 'How should we finish it — fold only, blind hem, or cut?',
+      placeholder: isTamil
+        ? 'எ.கா. மடித்து தைக்கவும், வெட்ட வேண்டாம்'
+        : 'e.g. fold only, do not cut, blind hem',
+      quickHints: ['Fold only, do not cut', 'Blind hem', 'Overlock & hem'],
+      reason: 'missing',
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Applies a short direct reply (spoken or typed) to the targeted question field
+ * so answers like "a blouse", "quarter inch", or "fold only, do not cut" populate
+ * the active editable draft immediately without inventing unrelated fields.
+ */
+export function applyTargetedAnswerToDraft(
+  current: FormDraftState,
+  targetField: IntakeQuestionTarget,
+  rawAnswer: string
+): {
+  nextDraft: FormDraftState;
+  updatedFields: MergeFieldKey[];
+} {
+  const answer = rawAnswer.trim();
+  if (!answer || targetField === 'conflict') {
+    return { nextDraft: current, updatedFields: [] };
+  }
+
+  const nextDraft: FormDraftState = {
+    ...current,
+    preservedPhrases: [...current.preservedPhrases],
+  };
+  const updatedFields: MergeFieldKey[] = [];
+
+  const addPhrase = (phrase: string) => {
+    const clean = cleanPreservedPhrase(phrase);
+    if (!clean) return;
+    const key = normalizePreservedPhraseKey(clean);
+    if (
+      !nextDraft.preservedPhrases.some((p) => normalizePreservedPhraseKey(p) === key) &&
+      nextDraft.preservedPhrases.length < 10
+    ) {
+      nextDraft.preservedPhrases.push(clean);
+    }
+  };
+
+  if (targetField === 'garment') {
+    const cleanedGarment = answer
+      .replace(/^(?:it'?s\s+|make\s+|stitch\s+|for\s+)?(?:a|an|the)\s+/i, '')
+      .replace(/[.!?]+$/g, '')
+      .trim();
+    if (cleanedGarment && !isUnspecifiedGarmentValue(cleanedGarment)) {
+      const nextGarment = clamp(capitalizeFirst(cleanedGarment), 100);
+      nextDraft.garment = nextGarment;
+      updatedFields.push('garment');
+
+      // If alteration still contains a generic placeholder (e.g. "Stitch new garment from silk saree"),
+      // update it cleanly to reference the concrete garment without disturbing source/notes or manual edits.
+      if (isGenericPlaceholderAlteration(nextDraft.alteration)) {
+        const replaced = nextDraft.alteration.replace(
+          /\b(?:(?:a|an|the|this|that|my|some|any|one|another)\s+)?(?:(?:new|custom|finished|stitched|tailored|altered|fresh|generic|unspecified|unknown)\s+)*(?:garments?|items?|outfits?|clothes|clothing|pieces?(?:\s+of\s+clothing)?|new\s+dress)\b/i,
+          nextGarment.toLowerCase()
+        );
+        if (replaced && replaced !== nextDraft.alteration) {
+          nextDraft.alteration = clamp(capitalizeFirst(replaced), 200);
+          updatedFields.push('alteration');
+        }
+      }
+    }
+    return { nextDraft, updatedFields };
+  }
+
+  if (targetField === 'alteration') {
+    nextDraft.alteration = clamp(capitalizeFirst(answer.replace(/[.!?]+$/g, '')), 200);
+    updatedFields.push('alteration');
+
+    // If the reply also states an explicit measurement & unit (e.g. "shorten sleeves by quarter inch"),
+    // populate amount & unit cleanly without overwriting an existing value.
+    if (!nextDraft.amount.trim()) {
+      const embeddedFraction = preserveExactFraction('', answer);
+      const embeddedMeasure = extractFallbackMeasurementFromText(answer);
+      const embeddedUnitMatch = answer.match(
+        /\b(inches|inch|in\.?|cms?|centimet(?:er|re)s?|mm|millimet(?:er|re)s?|fingers?)\b/i
+      );
+      const embeddedAmount = embeddedMeasure?.measurement || embeddedFraction;
+      if (embeddedAmount) {
+        nextDraft.amount = clamp(embeddedAmount.replace(/\s+/g, ' '), 60);
+        updatedFields.push('amount');
+        const rawUnit = embeddedMeasure?.unit || (embeddedUnitMatch?.[1] ?? '');
+        if (rawUnit) {
+          const mapped = applyUnitToDraft(rawUnit);
+          nextDraft.unit = mapped.unit;
+          nextDraft.customUnit = mapped.customUnit;
+          updatedFields.push('unit');
+        }
+      }
+    }
+
+    if (hasNonCutConstraint(answer)) {
+      addPhrase('do not cut');
+      if (!nextDraft.method.trim() && /\bfold\b/i.test(answer)) {
+        nextDraft.method = 'Fold only, do not cut';
+        updatedFields.push('method');
+      }
+    }
+
+    return { nextDraft, updatedFields };
+  }
+
+  if (targetField === 'amount') {
+    const parsedFraction = preserveExactFraction('', answer);
+    const fallbackMeasure = extractFallbackMeasurementFromText(answer);
+    const wordUnitMatch = answer.match(/\b(inches|inch|in\.?|cms?|centimet(?:er|re)s?|mm|millimet(?:er|re)s?|fingers?)\b/i);
+    const spokenWordFraction =
+      /\bthree[- ]quarters?\b/i.test(answer)
+        ? '3/4'
+        : /\bquarter\b/i.test(answer)
+          ? '1/4'
+          : /\bhalf\b/i.test(answer)
+            ? '1/2'
+            : '';
+    const amountVal =
+      fallbackMeasure?.measurement ||
+      parsedFraction ||
+      spokenWordFraction ||
+      (answer.match(
+        new RegExp(`(\\d+\\s*[${UNICODE_FRACTION_CHARS}]|[${UNICODE_FRACTION_CHARS}]|\\d+\\s+\\d+\\/\\d+|\\d+\\/\\d+|\\d+(?:\\.\\d+)?)`)
+      )?.[1] ?? '');
+
+    if (amountVal) {
+      nextDraft.amount = clamp(amountVal.replace(/\s+/g, ' '), 60);
+      updatedFields.push('amount');
+      const rawUnit = fallbackMeasure?.unit || (wordUnitMatch?.[1] ?? '');
+      if (rawUnit) {
+        const mapped = applyUnitToDraft(rawUnit);
+        nextDraft.unit = mapped.unit;
+        nextDraft.customUnit = mapped.customUnit;
+        updatedFields.push('unit');
+      }
+    }
+    return { nextDraft, updatedFields };
+  }
+
+  if (targetField === 'method') {
+    const cleanMethod = clamp(capitalizeFirst(answer.replace(/[.!?]+$/g, '')), 140);
+    if (cleanMethod) {
+      nextDraft.method = cleanMethod;
+      updatedFields.push('method');
+      if (hasNonCutConstraint(cleanMethod)) {
+        addPhrase('do not cut');
+        if (!hasNonCutConstraint(nextDraft.notes)) {
+          nextDraft.notes = clamp(
+            nextDraft.notes ? `${nextDraft.notes}; Do not cut` : 'Do not cut',
+            300
+          );
+          updatedFields.push('notes');
+        }
+      }
+    }
+    return { nextDraft, updatedFields };
+  }
+
+  return { nextDraft, updatedFields };
+}
+
+
 

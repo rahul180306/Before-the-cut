@@ -13,6 +13,7 @@ import {
 } from 'firebase/firestore';
 import { getFirebaseServices, handleFirestoreError, OperationType } from './firebase';
 import {
+  buildImportedCloudTicketId,
   buildInitialShopProfile,
   buildReopenedTicket,
   GUEST_SAMPLE_TICKET_ID,
@@ -25,6 +26,7 @@ import {
   getShopTimezone,
   sanitizeAlterationFields,
   validateConfirmationAttempt,
+  validateTicketBundleForCloudImport,
   type AlterationFields,
   type ConversationTurnRecord,
   type ShopProfile,
@@ -37,6 +39,76 @@ import {
 
 export type StorageMode = 'firebase' | 'preview';
 
+export type GuestTicketOrigin = 'seeded-demo' | 'guest-sample' | 'guest-created';
+
+export const SEEDED_DEMO_TICKET_ID = GUEST_SAMPLE_TICKET_ID;
+
+export interface ImportedTicketRecordMeta {
+  cloudTicketId: string;
+  cloudTicketNumber: string;
+  importedAt: string;
+}
+
+export interface GuestImportCandidate {
+  sourceTicketId: string;
+  ticketNumber: string;
+  garment: string;
+  status: TicketStatus;
+  latestRevisionNumber: number;
+  createdAt: string;
+  updatedAt: string;
+  detail: TicketDetail;
+}
+
+export interface GuestExcludedSample {
+  sourceTicketId: string;
+  ticketNumber: string;
+  garment: string;
+  origin: 'seeded-demo' | 'guest-sample';
+  reason: string;
+}
+
+export interface GuestAlreadyImportedItem {
+  sourceTicketId: string;
+  ticketNumber: string;
+  garment: string;
+  cloudTicketId: string;
+  cloudTicketNumber: string;
+  importedAt: string;
+}
+
+export interface GuestImportInventory {
+  eligible: GuestImportCandidate[];
+  excludedSamples: GuestExcludedSample[];
+  alreadyImported: GuestAlreadyImportedItem[];
+}
+
+export interface GuestImportItemResult {
+  sourceTicketId: string;
+  sourceTicketNumber: string;
+  garment: string;
+  status: 'imported' | 'already-imported' | 'failed';
+  cloudTicketId?: string;
+  cloudTicketNumber?: string;
+  error?: string;
+}
+
+export interface GuestImportSummary {
+  destinationUid: string;
+  imported: GuestImportItemResult[];
+  alreadyImported: GuestImportItemResult[];
+  failed: GuestImportItemResult[];
+  excludedCount: number;
+  abortedReason?: string;
+}
+
+export interface ImportGuestTicketsInput {
+  destinationUid: string;
+  getCurrentUid?: () => string | null;
+  sourceTicketIds?: string[];
+  onProgress?: (done: number, total: number) => void;
+}
+
 const PREVIEW_STORAGE_KEY = 'btc_preview_workspace_v1';
 
 interface PreviewStoreState {
@@ -44,6 +116,8 @@ interface PreviewStoreState {
   tickets: Record<string, TicketRecord>;
   revisions: Record<string, TicketRevisionRecord[]>;
   turns: Record<string, ConversationTurnRecord[]>;
+  ticketOrigins?: Record<string, GuestTicketOrigin>;
+  importedByUid?: Record<string, Record<string, ImportedTicketRecordMeta>>;
 }
 
 const previewListeners = new Set<() => void>();
@@ -146,7 +220,26 @@ function createDefaultPreviewState(): PreviewStoreState {
     tickets: { [ticketId]: sampleTicket },
     revisions: { [ticketId]: [sampleRev] },
     turns: { [ticketId]: [sampleTurn] },
+    ticketOrigins: { [ticketId]: 'seeded-demo' },
+    importedByUid: {},
   };
+}
+
+function readExistingPreviewStateWithoutSeeding(): PreviewStoreState | null {
+  if (typeof window === 'undefined') {
+    return null;
+  }
+  try {
+    const raw = window.localStorage.getItem(PREVIEW_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as PreviewStoreState;
+    if (!parsed?.shop?.shopId || !parsed.tickets) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
 }
 
 function readPreviewState(): PreviewStoreState {
@@ -427,6 +520,7 @@ export async function getTicketDetail(
 
 export interface CreateTicketInput {
   clientTicketId?: string;
+  localOrigin?: 'guest-created' | 'guest-sample';
   customerName: string;
   customerReference: string;
   ownerLanguage: SupportedLanguage;
@@ -547,6 +641,10 @@ export async function createTicketWithRevision(
     state.tickets[ticketId] = ticket;
     state.revisions[ticketId] = [revision];
     state.turns[ticketId] = turns;
+    state.ticketOrigins = {
+      ...(state.ticketOrigins ?? {}),
+      [ticketId]: input.localOrigin ?? 'guest-created',
+    };
     writePreviewState(state);
 
     return { ticket, revisions: [revision], turns };
@@ -1130,6 +1228,9 @@ export async function deleteTicket(
     delete state.tickets[ticketId];
     delete state.revisions[ticketId];
     delete state.turns[ticketId];
+    if (state.ticketOrigins) {
+      delete state.ticketOrigins[ticketId];
+    }
     writePreviewState(state);
     return;
   }
@@ -1152,19 +1253,488 @@ export async function deleteTicket(
   }
 }
 
-/** Tickets the visitor created in Guest mode (the built-in sample is excluded). */
-export function listGuestCreatedTickets(): TicketDetail[] {
-  if (typeof window === 'undefined') return [];
-  let raw: string | null = null;
-  try {
-    raw = window.localStorage.getItem(PREVIEW_STORAGE_KEY);
-  } catch {
-    return [];
+function classifyGuestTicketOrigin(
+  state: PreviewStoreState,
+  ticket: TicketRecord
+): GuestTicketOrigin {
+  if (ticket.ticketId === SEEDED_DEMO_TICKET_ID) {
+    return 'seeded-demo';
   }
-  if (!raw) return [];
-  const state = readPreviewState();
+  const explicit = state.ticketOrigins?.[ticket.ticketId];
+  if (explicit === 'seeded-demo' || explicit === 'guest-sample' || explicit === 'guest-created') {
+    return explicit;
+  }
+  const notes = ticket.latestFields?.notes || '';
+  if (/fictional guest demo sample/i.test(notes) || notes === 'Preview sample ticket') {
+    return 'guest-sample';
+  }
+  return 'guest-created';
+}
+
+/**
+ * Inspects local browser guest storage without seeding or touching Firebase.
+ * Separates user-created guest tickets from seeded/sample fixtures and tracks per-UID import deduplication.
+ */
+export function getGuestImportInventory(
+  destinationUid?: string | null
+): GuestImportInventory {
+  const empty: GuestImportInventory = {
+    eligible: [],
+    excludedSamples: [],
+    alreadyImported: [],
+  };
+  const state = readExistingPreviewStateWithoutSeeding();
+  if (!state) return empty;
+
+  const uidKey = destinationUid?.trim() || '';
+  const importedMap = uidKey ? (state.importedByUid?.[uidKey] ?? {}) : {};
+
+  const sortedTickets = Object.values(state.tickets).sort((a, b) =>
+    (a.createdAt || '').localeCompare(b.createdAt || '')
+  );
+
+  for (const ticket of sortedTickets) {
+    const origin = classifyGuestTicketOrigin(state, ticket);
+    if (origin === 'seeded-demo') {
+      empty.excludedSamples.push({
+        sourceTicketId: ticket.ticketId,
+        ticketNumber: ticket.ticketNumber,
+        garment: ticket.garment || 'Garment pending',
+        origin: 'seeded-demo',
+        reason: 'Built-in demo sample ticket',
+      });
+      continue;
+    }
+    if (origin === 'guest-sample') {
+      empty.excludedSamples.push({
+        sourceTicketId: ticket.ticketId,
+        ticketNumber: ticket.ticketNumber,
+        garment: ticket.garment || 'Garment pending',
+        origin: 'guest-sample',
+        reason: 'Loaded from guest demo sample',
+      });
+      continue;
+    }
+
+    const syncedMeta = importedMap[ticket.ticketId];
+    if (syncedMeta) {
+      empty.alreadyImported.push({
+        sourceTicketId: ticket.ticketId,
+        ticketNumber: ticket.ticketNumber,
+        garment: ticket.garment || 'Garment pending',
+        cloudTicketId: syncedMeta.cloudTicketId,
+        cloudTicketNumber: syncedMeta.cloudTicketNumber,
+        importedAt: syncedMeta.importedAt,
+      });
+      continue;
+    }
+
+    const revisions = [...(state.revisions[ticket.ticketId] ?? [])].sort(
+      (a, b) => b.revisionNumber - a.revisionNumber
+    );
+    const turns = [...(state.turns[ticket.ticketId] ?? [])].sort(
+      (a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()
+    );
+
+    empty.eligible.push({
+      sourceTicketId: ticket.ticketId,
+      ticketNumber: ticket.ticketNumber,
+      garment: ticket.garment || 'Garment pending',
+      status: ticket.status,
+      latestRevisionNumber: ticket.latestRevisionNumber,
+      createdAt: ticket.createdAt,
+      updatedAt: ticket.updatedAt,
+      detail: { ticket, revisions, turns },
+    });
+  }
+
+  return empty;
+}
+
+export function recordGuestTicketImported(
+  destinationUid: string,
+  sourceTicketId: string,
+  meta: ImportedTicketRecordMeta
+): void {
+  const uidKey = destinationUid.trim();
+  if (!uidKey) return;
+  const state = readExistingPreviewStateWithoutSeeding();
+  if (!state) return;
+
+  const currentUidMap = state.importedByUid?.[uidKey] ?? {};
+  state.importedByUid = {
+    ...(state.importedByUid ?? {}),
+    [uidKey]: {
+      ...currentUidMap,
+      [sourceTicketId]: meta,
+    },
+  };
+  writePreviewState(state);
+}
+
+/**
+ * Re-keys a local guest ticket bundle to a destination cloud shop while emitting
+ * strictly Firestore-rules-compliant ticket, revision, and turn documents.
+ */
+export function buildRemappedCloudBundle(
+  detail: TicketDetail,
+  destinationUid: string,
+  cloudTicketId: string,
+  cloudTicketNumber: string
+): TicketDetail {
+  const remapped = remapGuestTicket(detail, cloudTicketId, cloudTicketNumber, destinationUid);
+  const t = remapped.ticket;
+  const now = new Date().toISOString();
+
+  const ownerLanguage: SupportedLanguage = t.ownerLanguage === 'ta' ? 'ta' : 'en';
+  const customerLanguage: SupportedLanguage = t.customerLanguage === 'en' ? 'en' : 'ta';
+  const createdAt = clampText(t.createdAt, 64) || now;
+  const updatedAt = clampText(t.updatedAt, 64) || createdAt;
+  const instructionAt = clampText(t.instructionAt, 64) || updatedAt;
+  const cleanLatestFields = sanitizeAlterationFields(t.latestFields);
+  const latestInstructionSummary =
+    clampText(t.latestInstructionSummary, 600) || buildInstructionSummary(cleanLatestFields);
+
+  const seenRevNumbers = new Set<number>();
+  const cleanRevisions: TicketRevisionRecord[] = [];
+  for (const r of remapped.revisions) {
+    const rawNum = Math.floor(Number(r.revisionNumber));
+    const revNum = Number.isFinite(rawNum)
+      ? Math.max(1, Math.min(1000, rawNum))
+      : cleanRevisions.length + 1;
+    if (seenRevNumbers.has(revNum)) continue;
+    seenRevNumbers.add(revNum);
+
+    const revFields = sanitizeAlterationFields(r.fields);
+    const revStatus: TicketRevisionRecord['status'] =
+      r.status === 'Draft' ||
+      r.status === 'Awaiting confirmation' ||
+      r.status === 'Confirmed' ||
+      r.status === 'Superseded'
+        ? r.status
+        : 'Draft';
+    const revConfirmedAt = clampText(r.confirmedAt, 64);
+
+    cleanRevisions.push({
+      revisionId: `rev-${String(revNum).padStart(4, '0')}`,
+      revisionNumber: revNum,
+      ticketId: cloudTicketId,
+      shopId: destinationUid,
+      spokenLanguage: r.spokenLanguage === 'ta' ? 'ta' : 'en',
+      translatedLanguage: r.translatedLanguage === 'ta' ? 'ta' : 'en',
+      originalTranscript: clampText(r.originalTranscript, 2000),
+      translatedText: clampText(r.translatedText, 2000),
+      instructionSummary: clampText(r.instructionSummary, 600) || buildInstructionSummary(revFields),
+      fields: revFields,
+      changes: Array.isArray(r.changes) ? r.changes.slice(0, 16) : [],
+      missingFields: Array.isArray(r.missingFields)
+        ? r.missingFields.map((f) => clampText(f, 60)).filter(Boolean).slice(0, 12)
+        : [],
+      instructionAt: clampText(r.instructionAt, 64) || instructionAt,
+      status: revStatus,
+      ...(revConfirmedAt ? { confirmedAt: revConfirmedAt } : {}),
+      createdAt: clampText(r.createdAt, 64) || createdAt,
+    });
+  }
+
+  const maxRevFromList = cleanRevisions.reduce(
+    (max, r) => (r.revisionNumber > max ? r.revisionNumber : max),
+    0
+  );
+  const rawLatestRev = Math.floor(Number(t.latestRevisionNumber));
+  const latestRevisionNumber = Math.max(
+    1,
+    Math.min(1000, Math.max(Number.isFinite(rawLatestRev) ? rawLatestRev : 1, maxRevFromList))
+  );
+  const rawConfirmedRev = Math.floor(Number(t.confirmedRevisionNumber));
+  const clampedConfirmedRev = Number.isFinite(rawConfirmedRev)
+    ? Math.max(0, Math.min(latestRevisionNumber, rawConfirmedRev))
+    : 0;
+
+  const baseStatus: TicketStatus =
+    t.status === 'Draft' ||
+    t.status === 'Awaiting confirmation' ||
+    t.status === 'Ready for work' ||
+    t.status === 'Completed'
+      ? t.status
+      : 'Draft';
+
+  const status: TicketStatus =
+    (baseStatus === 'Ready for work' || baseStatus === 'Completed') &&
+    clampedConfirmedRev !== latestRevisionNumber
+      ? 'Awaiting confirmation'
+      : baseStatus;
+  const confirmedRevisionNumber =
+    status === 'Ready for work' || status === 'Completed'
+      ? latestRevisionNumber
+      : clampedConfirmedRev;
+
+  const cleanTicket: TicketRecord = {
+    ticketId: cloudTicketId,
+    shopId: destinationUid,
+    ticketNumber: cloudTicketNumber,
+    customerName: clampText(t.customerName, 100),
+    customerReference: clampText(t.customerReference, 60),
+    garment: clampText(t.garment, 100) || 'Garment pending',
+    status,
+    ownerLanguage,
+    customerLanguage,
+    latestInstructionSummary,
+    latestConfirmedInstruction:
+      confirmedRevisionNumber > 0
+        ? clampText(t.latestConfirmedInstruction, 600) || latestInstructionSummary
+        : clampText(t.latestConfirmedInstruction, 600),
+    latestFields: cleanLatestFields,
+    latestRevisionNumber,
+    confirmedRevisionNumber,
+    instructionAt,
+    pickupDeadline: clampText(t.pickupDeadline, 64),
+    createdAt,
+    updatedAt,
+  };
+
+  if (cleanRevisions.length === 0) {
+    cleanRevisions.push({
+      revisionId: `rev-${String(latestRevisionNumber).padStart(4, '0')}`,
+      revisionNumber: latestRevisionNumber,
+      ticketId: cloudTicketId,
+      shopId: destinationUid,
+      spokenLanguage: customerLanguage,
+      translatedLanguage: ownerLanguage,
+      originalTranscript: latestInstructionSummary,
+      translatedText: latestInstructionSummary,
+      instructionSummary: latestInstructionSummary,
+      fields: cleanLatestFields,
+      changes: [],
+      missingFields: detectMissingFields(cleanLatestFields),
+      instructionAt,
+      status:
+        status === 'Ready for work' || status === 'Completed'
+          ? 'Confirmed'
+          : status === 'Awaiting confirmation'
+            ? 'Awaiting confirmation'
+            : 'Draft',
+      ...(status === 'Ready for work' || status === 'Completed' ? { confirmedAt: updatedAt } : {}),
+      createdAt,
+    });
+  }
+
+  const seenTurnIds = new Set<string>();
+  const cleanTurns: ConversationTurnRecord[] = remapped.turns.map((turn, idx) => {
+    const candidateId =
+      turn.turnId && /^[a-zA-Z0-9_-]{1,128}$/.test(turn.turnId)
+        ? turn.turnId
+        : `turn-${String(idx + 1).padStart(4, '0')}`;
+    const turnId = seenTurnIds.has(candidateId)
+      ? `turn-${String(idx + 1).padStart(4, '0')}-${seenTurnIds.size + 1}`
+      : candidateId;
+    seenTurnIds.add(turnId);
+
+    const rawTurnRev = Math.floor(Number(turn.revisionNumber));
+    const turnRev = Number.isFinite(rawTurnRev)
+      ? Math.max(1, Math.min(1000, rawTurnRev))
+      : 1;
+
+    return {
+      turnId,
+      ticketId: cloudTicketId,
+      shopId: destinationUid,
+      speaker: turn.speaker === 'owner' ? 'owner' : 'customer',
+      sourceLanguage: turn.sourceLanguage === 'ta' ? 'ta' : 'en',
+      targetLanguage: turn.targetLanguage === 'ta' ? 'ta' : 'en',
+      originalText: clampText(turn.originalText, 2000),
+      translatedText: clampText(turn.translatedText, 2000),
+      revisionNumber: turnRev,
+      createdAt: clampText(turn.createdAt, 64) || createdAt,
+    };
+  });
+
+  return {
+    ticket: cleanTicket,
+    revisions: cleanRevisions,
+    turns: cleanTurns,
+  };
+}
+
+/**
+ * Copies eligible guest-created local tickets into the signed-in user's Firestore shop.
+ * Uses deterministic per-UID cloud ticket IDs for idempotency/deduplication across retries,
+ * retains local guest tickets in the browser, and aborts cleanly if auth state changes mid-import.
+ */
+export async function importGuestTicketsToCloud(
+  input: ImportGuestTicketsInput
+): Promise<GuestImportSummary> {
+  const destinationUid = input.destinationUid.trim();
+  if (!destinationUid) {
+    throw new Error('A signed-in shop account is required to import guest tickets.');
+  }
+
+  const services = getFirebaseServices();
+  if (!services) {
+    throw new Error('Firebase services are not configured.');
+  }
+
+  const inventory = getGuestImportInventory(destinationUid);
+  const summary: GuestImportSummary = {
+    destinationUid,
+    imported: [],
+    alreadyImported: [],
+    failed: [],
+    excludedCount: inventory.excludedSamples.length,
+  };
+
+  const requestedSet = input.sourceTicketIds ? new Set(input.sourceTicketIds) : null;
+  if (requestedSet) {
+    for (const already of inventory.alreadyImported) {
+      if (requestedSet.has(already.sourceTicketId)) {
+        summary.alreadyImported.push({
+          sourceTicketId: already.sourceTicketId,
+          sourceTicketNumber: already.ticketNumber,
+          garment: already.garment,
+          status: 'already-imported',
+          cloudTicketId: already.cloudTicketId,
+          cloudTicketNumber: already.cloudTicketNumber,
+        });
+      }
+    }
+  }
+
+  const candidates = requestedSet
+    ? inventory.eligible.filter((item) => requestedSet.has(item.sourceTicketId))
+    : inventory.eligible;
+
+  const db = services.db;
+  const shopRef = doc(db, 'shops', destinationUid);
+  let done = 0;
+
+  for (const candidate of candidates) {
+    if (input.getCurrentUid && input.getCurrentUid() !== destinationUid) {
+      summary.abortedReason =
+        'Sign-in session changed before all tickets were imported. Remaining guest tickets are still safely stored in this browser.';
+      break;
+    }
+
+    const validation = validateTicketBundleForCloudImport(candidate.detail);
+    if (!validation.ok) {
+      summary.failed.push({
+        sourceTicketId: candidate.sourceTicketId,
+        sourceTicketNumber: candidate.ticketNumber,
+        garment: candidate.garment,
+        status: 'failed',
+        error: validation.reason,
+      });
+      done += 1;
+      input.onProgress?.(done, candidates.length);
+      continue;
+    }
+
+    const cloudTicketId = buildImportedCloudTicketId(destinationUid, candidate.sourceTicketId);
+    const ticketRef = doc(db, 'shops', destinationUid, 'tickets', cloudTicketId);
+
+    try {
+      const outcome = await runTransaction(db, async (tx) => {
+        const existingSnap = await tx.get(ticketRef);
+        if (existingSnap.exists()) {
+          const existingTicket = existingSnap.data() as TicketRecord;
+          return {
+            kind: 'already-imported' as const,
+            cloudTicketId,
+            cloudTicketNumber: existingTicket.ticketNumber,
+          };
+        }
+
+        const shopSnap = await tx.get(shopRef);
+        if (!shopSnap.exists()) {
+          throw new Error('Shop profile not initialized.');
+        }
+        const shopData = shopSnap.data() as ShopProfile;
+        const seq = shopData.nextTicketSequence || 1;
+        const cloudTicketNumber = formatTicketNumber(seq);
+        const now = new Date().toISOString();
+
+        const bundle = buildRemappedCloudBundle(
+          candidate.detail,
+          destinationUid,
+          cloudTicketId,
+          cloudTicketNumber
+        );
+
+        tx.update(shopRef, {
+          nextTicketSequence: seq + 1,
+          updatedAt: now,
+        });
+        tx.set(ticketRef, bundle.ticket);
+        for (const rev of bundle.revisions) {
+          tx.set(
+            doc(db, 'shops', destinationUid, 'tickets', cloudTicketId, 'revisions', rev.revisionId),
+            rev
+          );
+        }
+        for (const turn of bundle.turns) {
+          tx.set(
+            doc(db, 'shops', destinationUid, 'tickets', cloudTicketId, 'turns', turn.turnId),
+            turn
+          );
+        }
+
+        return {
+          kind: 'imported' as const,
+          cloudTicketId,
+          cloudTicketNumber,
+        };
+      });
+
+      recordGuestTicketImported(destinationUid, candidate.sourceTicketId, {
+        cloudTicketId: outcome.cloudTicketId,
+        cloudTicketNumber: outcome.cloudTicketNumber,
+        importedAt: new Date().toISOString(),
+      });
+
+      if (outcome.kind === 'already-imported') {
+        summary.alreadyImported.push({
+          sourceTicketId: candidate.sourceTicketId,
+          sourceTicketNumber: candidate.ticketNumber,
+          garment: candidate.garment,
+          status: 'already-imported',
+          cloudTicketId: outcome.cloudTicketId,
+          cloudTicketNumber: outcome.cloudTicketNumber,
+        });
+      } else {
+        summary.imported.push({
+          sourceTicketId: candidate.sourceTicketId,
+          sourceTicketNumber: candidate.ticketNumber,
+          garment: candidate.garment,
+          status: 'imported',
+          cloudTicketId: outcome.cloudTicketId,
+          cloudTicketNumber: outcome.cloudTicketNumber,
+        });
+      }
+    } catch (err) {
+      summary.failed.push({
+        sourceTicketId: candidate.sourceTicketId,
+        sourceTicketNumber: candidate.ticketNumber,
+        garment: candidate.garment,
+        status: 'failed',
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Unable to copy this ticket right now.',
+      });
+    }
+
+    done += 1;
+    input.onProgress?.(done, candidates.length);
+  }
+
+  return summary;
+}
+
+/** Tickets the visitor created in Guest mode (the built-in sample and demo samples are excluded). */
+export function listGuestCreatedTickets(): TicketDetail[] {
+  const state = readExistingPreviewStateWithoutSeeding();
+  if (!state) return [];
   return Object.values(state.tickets)
-    .filter((t) => t.ticketId !== GUEST_SAMPLE_TICKET_ID)
+    .filter((t) => classifyGuestTicketOrigin(state, t) === 'guest-created')
     .map((ticket) => ({
       ticket,
       revisions: state.revisions[ticket.ticketId] ?? [],
@@ -1177,12 +1747,16 @@ function removeGuestTicket(ticketId: string): void {
   delete state.tickets[ticketId];
   delete state.revisions[ticketId];
   delete state.turns[ticketId];
+  if (state.ticketOrigins) {
+    delete state.ticketOrigins[ticketId];
+  }
   writePreviewState(state);
 }
 
 /**
  * Copy every guest-created ticket into the signed-in shop with a fresh ticket number.
- * Each ticket moves in its own transaction and is removed from the browser right after,
+ * Each ticket moves in its own transaction with a deterministic collision-free cloud ID
+ * and sanitized rules-compliant payload, and is removed from the browser right after,
  * so a failed run can be retried without creating duplicates.
  */
 export async function migrateGuestTicketsToShop(
@@ -1192,32 +1766,51 @@ export async function migrateGuestTicketsToShop(
   if (pending.length === 0) return { moved: 0, failed: 0 };
   const services = getFirebaseServices();
   if (!services) throw new Error('Firebase services are not configured.');
+
+  const currentUser = services.auth.currentUser;
+  if (!currentUser || currentUser.uid !== shopId) {
+    return { moved: 0, failed: pending.length };
+  }
+  await currentUser.getIdToken();
+
   const db = services.db;
   const shopRef = doc(db, 'shops', shopId);
   let moved = 0;
   let failed = 0;
 
   const ordered = [...pending].sort((a, b) =>
-    a.ticket.createdAt.localeCompare(b.ticket.createdAt)
+    (a.ticket.createdAt || '').localeCompare(b.ticket.createdAt || '')
   );
   for (const detail of ordered) {
+    const cloudTicketId = buildImportedCloudTicketId(shopId, detail.ticket.ticketId);
+    const ticketRef = doc(db, 'shops', shopId, 'tickets', cloudTicketId);
     try {
       await runTransaction(db, async (tx) => {
+        const existingSnap = await tx.get(ticketRef);
+        if (existingSnap.exists()) {
+          // Already migrated on a previous attempt before browser cleanup completed
+          return;
+        }
         const shopSnap = await tx.get(shopRef);
         if (!shopSnap.exists()) throw new Error('Shop profile not initialized.');
         const shopData = shopSnap.data() as ShopProfile;
         const seq = shopData.nextTicketSequence || 1;
         const ticketNumber = formatTicketNumber(seq);
-        const ticketId = ticketNumber.toLowerCase();
-        const next = remapGuestTicket(detail, ticketId, ticketNumber, shopId);
+        const next = buildRemappedCloudBundle(detail, shopId, cloudTicketId, ticketNumber);
         const now = new Date().toISOString();
         tx.update(shopRef, { nextTicketSequence: seq + 1, updatedAt: now });
-        tx.set(doc(db, 'shops', shopId, 'tickets', ticketId), next.ticket);
+        tx.set(ticketRef, next.ticket);
         for (const rev of next.revisions) {
-          tx.set(doc(db, 'shops', shopId, 'tickets', ticketId, 'revisions', rev.revisionId), rev);
+          tx.set(
+            doc(db, 'shops', shopId, 'tickets', cloudTicketId, 'revisions', rev.revisionId),
+            rev
+          );
         }
         for (const turn of next.turns) {
-          tx.set(doc(db, 'shops', shopId, 'tickets', ticketId, 'turns', turn.turnId), turn);
+          tx.set(
+            doc(db, 'shops', shopId, 'tickets', cloudTicketId, 'turns', turn.turnId),
+            turn
+          );
         }
       });
       removeGuestTicket(detail.ticket.ticketId);

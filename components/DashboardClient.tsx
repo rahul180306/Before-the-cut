@@ -56,6 +56,7 @@ const STATUS_SELECT_OPTIONS: Array<{ value: DashboardQueueFilter; label: string 
   { value: 'Ready for work', label: 'Ready for work' },
   { value: 'Draft', label: 'Draft' },
   { value: 'Completed', label: 'Completed' },
+  { value: 'Cancelled', label: 'Cancelled' },
 ];
 
 const EASE_SETTLE = [0.16, 1, 0.3, 1] as const;
@@ -70,6 +71,8 @@ function statusSurfaceClass(status: TicketStatus): string {
       return 'bg-[#F3EFE2] text-[var(--fx-ink)] border-[var(--fx-ink)]/20';
     case 'Completed':
       return 'bg-[#ECE8DD] text-[var(--fx-ink-muted)] border-[var(--fx-ink)]/15';
+    case 'Cancelled':
+      return 'bg-[#FBE9E7] text-[#6E1E19] border-red-900/30';
   }
 }
 
@@ -245,7 +248,7 @@ export function DashboardView({
     .map(({ t, meta }) => ({ ticketId: t.ticketId, ticketNumber: t.ticketNumber, pickupDeadline: t.pickupDeadline, overdue: meta.isOverdue, garment: t.garment }));
 
   const latestChange = [...tickets]
-    .filter((t) => t.latestRevisionNumber > 1 && t.status !== 'Completed')
+    .filter((t) => t.latestRevisionNumber > 1 && t.status !== 'Completed' && t.status !== 'Cancelled')
     .sort((a, b) => b.instructionAt.localeCompare(a.instructionAt))[0];
 
   const openTicket = (ticketId: string) =>
@@ -889,7 +892,7 @@ export function DashboardView({
 }
 
 function DashboardInner() {
-  const { shop, storageMode } = useAuth();
+  const { shop, storageMode, firebaseUser } = useAuth();
 
   const [tickets, setTickets] = useState<TicketRecord[]>([]);
   const [loading, setLoading] = useState(true);
@@ -951,10 +954,17 @@ function DashboardInner() {
   );
 
   useEffect(() => {
-    if (storageMode !== 'firebase' || !activeShopId || migrationStarted.current) return;
+    if (
+      storageMode !== 'firebase' ||
+      !activeShopId ||
+      firebaseUser?.uid !== activeShopId ||
+      migrationStarted.current
+    ) {
+      return;
+    }
     migrationStarted.current = true;
     runGuestMigration(activeShopId);
-  }, [activeShopId, storageMode, runGuestMigration]);
+  }, [activeShopId, firebaseUser?.uid, storageMode, runGuestMigration]);
 
   const handleRetryLoad = () => {
     setError(null);

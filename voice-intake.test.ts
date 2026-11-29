@@ -3,18 +3,29 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import {
+  applyTargetedAnswerToDraft,
+  areMeasurementsEquivalent,
   buildCombinedTurnsTranscript,
   buildTurnsForPersistence,
+  classifyMicrophoneError,
+  classifyVoiceApiError,
+  cleanPreservedPhrase,
+  createBlankDraftState,
   createTurnSnapshotFromDraft,
+  deriveNextIntakeQuestion,
   detectCriticalConflicts,
   formatToShopDatetimeLocal,
   isExtractedVoiceDraft,
+  isGenericPlaceholderAlteration,
+  isUnspecifiedGarmentValue,
   mapBcp47ToFirestoreLanguage,
   MAX_AUDIO_BYTES,
   MAX_RECORDING_SECONDS,
   MAX_TRANSCRIPT_CHARS,
   mergeExtractionIntoDraft,
   normalizeExtractedDraft,
+  parseComparableMeasurement,
+  parseStrictJsonObject,
   recalculateDraftFromExtraction,
   validateAudioUpload,
   validateTranscriptInput,
@@ -23,6 +34,14 @@ import {
   type MergeFieldKey,
 } from './lib/voice-intake.ts';
 import {
+  createLunaChatCompletion,
+  EXPLABS_BASE_URL,
+  EXPLABS_CHAT_COMPLETIONS_URL,
+  EXPLABS_LUNA_MODEL,
+  ExplabsConfigError,
+  ExplabsUpstreamError,
+} from './lib/explabs-luna-server.ts';
+import {
   GROQ_STT_MODEL,
   GROQ_TRANSCRIBE_URL,
   mapSttLocaleToGroqIsoLanguage,
@@ -30,6 +49,11 @@ import {
   transcribeAudioWithFallback,
   TranscriptionUpstreamError,
 } from './lib/voice-transcribe-server.ts';
+import {
+  extractTicketDraftWithFallback,
+  VoiceExtractConfigError,
+  VoiceExtractUpstreamError,
+} from './lib/voice-extract-server.ts';
 import { SarvamConfigError } from './lib/sarvam-server.ts';
 
 const ROOT = process.cwd();
@@ -481,7 +505,7 @@ test('Groq fallback failure modes, locale mapping, filename sanitization, and en
 
   const sampleAudio = new Uint8Array(1024).fill(5).buffer;
 
-  // Neither key configured -> 503 SarvamConfigError without calling fetch
+  // No provider keys configured -> 503 SarvamConfigError without calling fetch
   let fetchCalled = false;
   await assert.rejects(
     () =>
@@ -500,7 +524,7 @@ test('Groq fallback failure modes, locale mapping, filename sanitization, and en
   );
   assert.equal(fetchCalled, false);
 
-  // Both providers fail -> throws recoverable TranscriptionUpstreamError without leaking secrets
+  // Both Sarvam and Groq fail -> throws recoverable TranscriptionUpstreamError without leaking secrets
   await assert.rejects(
     () =>
       transcribeAudioWithFallback({
@@ -539,12 +563,28 @@ test('Groq fallback failure modes, locale mapping, filename sanitization, and en
   const envExample = readProjectFile('.env.example');
   const voiceStage = readProjectFile('components/new-ticket/VoiceCaptureStage.tsx');
   const transcribeRoute = readProjectFile('app/api/voice/transcribe/route.ts');
+  const transcribeServer = readProjectFile('lib/voice-transcribe-server.ts');
+  const extractServer = readProjectFile('lib/voice-extract-server.ts');
 
   assert.match(envExample, /^GROQ_API_KEY=/m);
+  assert.equal(envExample.includes('GEMINI_VOICE_MODEL'), false, 'GEMINI_VOICE_MODEL must be removed');
+  assert.equal(envExample.includes('GEMINI_API_KEY'), false, 'GEMINI_API_KEY must be removed from voice env example');
   assert.equal(envExample.includes('NEXT_PUBLIC_GROQ'), false);
+  assert.equal(envExample.includes('NEXT_PUBLIC_GEMINI'), false);
   assert.equal(voiceStage.includes('GROQ_API_KEY'), false);
+  assert.equal(voiceStage.includes('GEMINI_API_KEY'), false);
+  assert.equal(/gemini/i.test(voiceStage), false, 'VoiceCaptureStage must not mention Gemini');
+  assert.equal(/gemini/i.test(transcribeServer), false, 'voice-transcribe-server must not reference Gemini');
+  assert.equal(/gemini/i.test(extractServer), false, 'voice-extract-server must not reference Gemini');
+  assert.equal(
+    fs.existsSync(path.join(ROOT, 'lib/gemini-voice-server.ts')),
+    false,
+    'Orphaned lib/gemini-voice-server.ts must be deleted'
+  );
   assert.match(voiceStage, /Sarvam or Groq/);
   assert.match(voiceStage, /never stored/);
+  assert.match(voiceStage, /speechSynthesis/);
+  assert.match(voiceStage, /Read aloud/);
   // Route checks auth and upload validation before calling transcribeAudioWithFallback
   const postHandler = transcribeRoute.slice(transcribeRoute.indexOf('export async function POST'));
   assert.ok(
@@ -828,5 +868,1208 @@ test('deleting turns clears stale non-dirty AI fields while preserving manual ed
   assert.ok(combined.length > MAX_TRANSCRIPT_CHARS);
   assert.ok(combined.text.includes('B'.repeat(1200)), 'Combined turns must never be silently truncated');
 });
+
+test('2-tier transcription chain: Sarvam primary skips Groq, Sarvam failure falls back to Groq once, and Gemini never activates', async () => {
+  const sampleAudio = new Uint8Array(1024).fill(11).buffer;
+  const previousGeminiEnv = process.env.GEMINI_API_KEY;
+  process.env.GEMINI_API_KEY = 'unused-gemini-key-should-never-activate';
+
+  try {
+    // 1. Sarvam primary succeeds -> Groq is never called
+    const sarvamOnlyCalls: string[] = [];
+    const sarvamResult = await transcribeAudioWithFallback({
+      audioBuffer: sampleAudio,
+      mimeType: 'audio/webm;codecs=opus',
+      languageCode: 'en-IN',
+      sarvamApiKey: 'key-sarvam',
+      groqApiKey: 'key-groq',
+      fetchImpl: async (input) => {
+        sarvamOnlyCalls.push(String(input));
+        return new Response(
+          JSON.stringify({ transcript: 'Shorten blouse sleeves by 1/4 inch, do not cut', language_code: 'en-IN' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      },
+    });
+    assert.equal(sarvamResult.transcript, 'Shorten blouse sleeves by 1/4 inch, do not cut');
+    assert.deepEqual(sarvamOnlyCalls, ['https://api.sarvam.ai/speech-to-text']);
+
+    // 2. Sarvam fails + Groq succeeds -> exactly 2 calls (Sarvam -> Groq)
+    const twoTierCalls: string[] = [];
+    const groqResult = await transcribeAudioWithFallback({
+      audioBuffer: sampleAudio,
+      mimeType: 'audio/webm',
+      languageCode: 'ta-IN',
+      sarvamApiKey: 'key-sarvam',
+      groqApiKey: 'key-groq',
+      fetchImpl: async (input) => {
+        const url = String(input);
+        twoTierCalls.push(url);
+        if (url.includes('sarvam.ai')) {
+          return new Response('unavailable', { status: 503 });
+        }
+        return new Response(JSON.stringify({ text: 'கை அளவு 9½ இன்ச் வெட்ட வேண்டாம்' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      },
+    });
+    assert.equal(groqResult.transcript, 'கை அளவு 9½ இன்ச் வெட்ட வேண்டாம்');
+    assert.deepEqual(twoTierCalls, ['https://api.sarvam.ai/speech-to-text', GROQ_TRANSCRIBE_URL]);
+
+    // 3. Sarvam and Groq both unconfigured -> 503 SarvamConfigError with ZERO network calls even if GEMINI_API_KEY is set
+    let outboundCalls = 0;
+    await assert.rejects(
+      () =>
+        transcribeAudioWithFallback({
+          audioBuffer: sampleAudio,
+          mimeType: 'audio/webm',
+          languageCode: 'unknown',
+          sarvamApiKey: '',
+          groqApiKey: '',
+          fetchImpl: async () => {
+            outboundCalls += 1;
+            return new Response('', { status: 200 });
+          },
+        }),
+      (err: unknown) => err instanceof SarvamConfigError && err.status === 503
+    );
+    assert.equal(outboundCalls, 0);
+  } finally {
+    if (previousGeminiEnv === undefined) {
+      delete process.env.GEMINI_API_KEY;
+    } else {
+      process.env.GEMINI_API_KEY = previousGeminiEnv;
+    }
+  }
+});
+
+test('extractTicketDraftWithFallback: Sarvam-only path, malformed JSON handling, and zero Gemini fallback activation', async () => {
+  assert.equal(parseStrictJsonObject('not valid json at all'), null);
+  assert.equal(parseStrictJsonObject('["an", "array"]'), null);
+  assert.deepEqual(parseStrictJsonObject('```json\n{"garment":"Kurta"}\n```'), { garment: 'Kurta' });
+
+  const previousGeminiEnv = process.env.GEMINI_API_KEY;
+  process.env.GEMINI_API_KEY = 'unused-gemini-key-should-never-activate';
+
+  try {
+    // 1. Neither EXPLABS_API_KEY nor SARVAM_API_KEY configured -> 503 VoiceExtractConfigError with zero outbound calls
+    let anyCall = false;
+    await assert.rejects(
+      () =>
+        extractTicketDraftWithFallback({
+          transcript: 'Shorten kurta sleeves by 1/4 inch, fold only',
+          spokenLanguageCode: 'en-IN',
+          ownerLanguage: 'en',
+          timezone: 'Asia/Kolkata',
+          capturedAt: FIXED_CAPTURE,
+          explabsApiKey: '',
+          sarvamApiKey: '',
+          fetchImpl: async () => {
+            anyCall = true;
+            return new Response('', { status: 200 });
+          },
+        }),
+      (err: unknown) => err instanceof VoiceExtractConfigError && err.status === 503
+    );
+    assert.equal(anyCall, false);
+
+    // 2. Sarvam-only extraction succeeds cleanly when EXPLABS_API_KEY is empty
+    const sarvamOk = await extractTicketDraftWithFallback({
+      transcript: 'Shorten kurta hem 1/4 inch, fold only, do not cut',
+      spokenLanguageCode: 'en-IN',
+      ownerLanguage: 'en',
+      timezone: 'Asia/Kolkata',
+      capturedAt: FIXED_CAPTURE,
+      explabsApiKey: '',
+      sarvamApiKey: 'key-sarvam',
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    garment: 'Kurta',
+                    alteration: 'Shorten hem',
+                    measurement: '1/4',
+                    unit: 'inch',
+                    method: 'Fold only, do not cut',
+                    pickupDeadlineIso: '',
+                    pickupNeedsReview: false,
+                    pickupReviewQuote: '',
+                    preservedPhrases: ['do not cut'],
+                    notes: 'Do not cut',
+                    ambiguities: [],
+                    contradictions: [],
+                    optionalCustomerName: '',
+                    optionalOrderReference: '',
+                    optionalPhone: '',
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        ),
+    });
+    assert.equal(sarvamOk.fields.garment, 'Kurta');
+    assert.equal(sarvamOk.fields.measurement, '1/4');
+
+    // 3. Sarvam returns malformed non-JSON content -> clean 502 VoiceExtractUpstreamError (no Gemini fallback)
+    await assert.rejects(
+      () =>
+        extractTicketDraftWithFallback({
+          transcript: 'Shorten sleeves 1/2 inch',
+          spokenLanguageCode: 'en-IN',
+          ownerLanguage: 'en',
+          timezone: 'Asia/Kolkata',
+          capturedAt: FIXED_CAPTURE,
+          explabsApiKey: '',
+          sarvamApiKey: 'key-sarvam',
+          fetchImpl: async () =>
+            new Response(
+              JSON.stringify({
+                choices: [{ message: { content: 'Sorry, I cannot return JSON right now.' } }],
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } }
+            ),
+        }),
+      (err: unknown) => err instanceof VoiceExtractUpstreamError && err.status === 502
+    );
+
+    // 4. Sarvam rejected key (401) -> surfaces clean VoiceExtractUpstreamError without leaking key
+    await assert.rejects(
+      () =>
+        extractTicketDraftWithFallback({
+          transcript: 'Shorten sleeves 1/2 inch',
+          spokenLanguageCode: 'en-IN',
+          ownerLanguage: 'en',
+          timezone: 'Asia/Kolkata',
+          capturedAt: FIXED_CAPTURE,
+          explabsApiKey: '',
+          sarvamApiKey: 'secret-sarvam-key-999',
+          fetchImpl: async () => new Response('unauthorized', { status: 401 }),
+        }),
+      (err: unknown) =>
+        err instanceof VoiceExtractUpstreamError &&
+        err.status === 502 &&
+        !err.message.includes('secret-sarvam-key-999')
+    );
+  } finally {
+    if (previousGeminiEnv === undefined) {
+      delete process.env.GEMINI_API_KEY;
+    } else {
+      process.env.GEMINI_API_KEY = previousGeminiEnv;
+    }
+  }
+});
+
+test('auth guard rejects missing/invalid bearer tokens before any provider call, and UI classifiers separate frame/mic/config/temp errors', () => {
+  // Server auth helper enforces Bearer token, Identity Toolkit lookup, disabled=false, and emailVerified=true
+  const serverAuth = readProjectFile('lib/server-auth.ts');
+  assert.match(serverAuth, /export async function verifyRequestAuth/);
+  assert.match(serverAuth, /extractBearerToken\(req\.headers\.get\('authorization'\)\)/);
+  assert.match(serverAuth, /throw new ServerAuthError\(401,/);
+  assert.match(serverAuth, /user\.disabled === true \|\| user\.emailVerified !== true/);
+
+  // Extract route must check verifyRequestAuth BEFORE body parsing and extractTicketDraftWithFallback
+  const extractRoute = readProjectFile('app/api/voice/extract/route.ts');
+  const extractPost = extractRoute.slice(extractRoute.indexOf('export async function POST'));
+  assert.ok(
+    extractPost.indexOf('verifyRequestAuth') >= 0 &&
+      extractPost.indexOf('verifyRequestAuth') < extractPost.indexOf('validateTranscriptInput') &&
+      extractPost.indexOf('validateTranscriptInput') <
+        extractPost.indexOf('extractTicketDraftWithFallback')
+  );
+
+  // Client components must never reference GEMINI_API_KEY or GEMINI_VOICE_MODEL
+  const newTicketClient = readProjectFile('components/NewTicketClient.tsx');
+  assert.equal(newTicketClient.includes('GEMINI_API_KEY'), false);
+  assert.equal(newTicketClient.includes('GEMINI_VOICE_MODEL'), false);
+
+  // Microphone classifier distinguishes embedded preview frame from top-level browser denial
+  const notAllowed = new Error('Permission denied');
+  notAllowed.name = 'NotAllowedError';
+  const frameBlocked = classifyMicrophoneError(notAllowed, {
+    isEmbeddedFrame: true,
+    isSecureContext: true,
+  });
+  assert.equal(frameBlocked.kind, 'embedded-frame');
+  assert.match(frameBlocked.message, /standalone HTTPS browser tab/i);
+
+  const browserDenied = classifyMicrophoneError(notAllowed, {
+    isEmbeddedFrame: false,
+    isSecureContext: true,
+  });
+  assert.equal(browserDenied.kind, 'permission-denied');
+  assert.match(browserDenied.message, /site settings/i);
+
+  const noMic = new Error('No device');
+  noMic.name = 'NotFoundError';
+  assert.equal(
+    classifyMicrophoneError(noMic, { isEmbeddedFrame: false, isSecureContext: true }).kind,
+    'no-device'
+  );
+
+  // Voice API classifier distinguishes 503 missing server setup vs 401 auth vs 422 silent clip vs 502 temporary
+  const configErr = classifyVoiceApiError({
+    status: 503,
+    code: 'TRANSCRIPTION_NOT_CONFIGURED',
+    phase: 'transcribe',
+  });
+  assert.equal(configErr.kind, 'not-configured');
+  assert.equal(configErr.retryable, false);
+
+  const authErr = classifyVoiceApiError({
+    status: 401,
+    code: 'AUTH_REQUIRED',
+    phase: 'extract',
+  });
+  assert.equal(authErr.kind, 'auth');
+  assert.equal(authErr.retryable, false);
+
+  const silentErr = classifyVoiceApiError({
+    status: 422,
+    code: 'NO_SPEECH_DETECTED',
+    phase: 'transcribe',
+  });
+  assert.equal(silentErr.kind, 'no-speech');
+  assert.equal(silentErr.retryable, true);
+
+  const tempErr = classifyVoiceApiError({
+    status: 502,
+    code: 'EXPLABS_UPSTREAM_ERROR',
+    phase: 'extract',
+  });
+  assert.equal(tempErr.kind, 'temporary');
+  assert.equal(tempErr.retryable, true);
+});
+
+test('Experiential Labs gpt-6-luna gateway uses exact URL, model id, Bearer auth, no redirects, redacted errors, and preserves stream/tools', async () => {
+  assert.equal(EXPLABS_BASE_URL, 'https://api.experientiallabs.ai/v1');
+  assert.equal(
+    EXPLABS_CHAT_COMPLETIONS_URL,
+    'https://api.experientiallabs.ai/v1/chat/completions'
+  );
+  assert.equal(EXPLABS_LUNA_MODEL, 'gpt-6-luna');
+
+  // 1. Missing key throws ExplabsConfigError (503) without making any network call
+  let called = false;
+  await assert.rejects(
+    () =>
+      createLunaChatCompletion(
+        { messages: [{ role: 'user', content: 'Hello' }] },
+        {
+          apiKey: '',
+          fetchImpl: async () => {
+            called = true;
+            return new Response('', { status: 200 });
+          },
+        }
+      ),
+    (err: unknown) => err instanceof ExplabsConfigError && err.status === 503
+  );
+  assert.equal(called, false);
+
+  // 2. Non-streaming tool-call request preserves tools, tool_choice, exact model id, Bearer auth, and redirect: 'error'
+  let capturedUrl = '';
+  let capturedInit: RequestInit | undefined;
+  let capturedBody: Record<string, unknown> = {};
+  const sampleTools = [
+    {
+      type: 'function',
+      function: {
+        name: 'record_tailoring_note',
+        parameters: { type: 'object', properties: { note: { type: 'string' } } },
+      },
+    },
+  ];
+  const toolResult = await createLunaChatCompletion(
+    {
+      messages: [{ role: 'user', content: 'Reply with tool call' }],
+      temperature: 0.1,
+      tools: sampleTools,
+      tool_choice: 'auto',
+      parallel_tool_calls: false,
+    },
+    {
+      apiKey: 'explabs-secret-test-key',
+      fetchImpl: async (input, init) => {
+        capturedUrl = String(input);
+        capturedInit = init;
+        capturedBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        return new Response(
+          JSON.stringify({
+            model: 'gpt-6-luna',
+            choices: [
+              {
+                finish_reason: 'tool_calls',
+                message: {
+                  role: 'assistant',
+                  content: null,
+                  tool_calls: [
+                    {
+                      id: 'call_1',
+                      type: 'function',
+                      function: {
+                        name: 'record_tailoring_note',
+                        arguments: '{"note":"keep the gold border"}',
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+            usage: {
+              prompt_tokens: 24,
+              completion_tokens: 12,
+              total_tokens: 36,
+              cost: 0.00012,
+              is_byok: false,
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      },
+    }
+  );
+
+  assert.equal(capturedUrl, 'https://api.experientiallabs.ai/v1/chat/completions');
+  assert.equal(capturedInit?.redirect, 'error');
+  assert.equal(capturedInit?.cache, 'no-store');
+  const headersObj = capturedInit?.headers as Record<string, string>;
+  assert.equal(headersObj['Authorization'], 'Bearer explabs-secret-test-key');
+  assert.equal(capturedBody['model'], 'gpt-6-luna');
+  assert.deepEqual(capturedBody['tools'], sampleTools);
+  assert.equal(capturedBody['tool_choice'], 'auto');
+  assert.equal(capturedBody['parallel_tool_calls'], false);
+  assert.equal(toolResult.finishReason, 'tool_calls');
+  assert.equal(toolResult.toolCalls.length, 1);
+  assert.equal(toolResult.usage.promptTokens, 24);
+  assert.equal(toolResult.usage.completionTokens, 12);
+  assert.equal(toolResult.usage.totalTokens, 36);
+  assert.equal(toolResult.usage.gatewayCost, 0.00012);
+  assert.equal(toolResult.usage.isByok, false);
+
+  // 3. Streaming request preserves stream: true and returns the raw stream Response
+  let streamBodyFlag: unknown = null;
+  const streamResult = await createLunaChatCompletion(
+    {
+      messages: [{ role: 'user', content: 'Stream reply' }],
+      stream: true,
+    },
+    {
+      apiKey: 'explabs-secret-test-key',
+      fetchImpl: async (_input, init) => {
+        const parsed = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        streamBodyFlag = parsed['stream'];
+        return new Response('data: {"choices":[{"delta":{"content":"OK"}}]}\n\n', {
+          status: 200,
+          headers: {
+            'Content-Type': 'text/event-stream',
+            'x-gateway-cost': '0.00004',
+            'x-is-byok': 'true',
+          },
+        });
+      },
+    }
+  );
+  assert.equal(streamBodyFlag, true);
+  assert.ok(streamResult.streamResponse instanceof Response);
+  assert.equal(streamResult.usage.gatewayCost, '0.00004');
+  assert.equal(streamResult.usage.isByok, true);
+
+  // 4. 401/403 auth rejection never leaks the API key in error message
+  await assert.rejects(
+    () =>
+      createLunaChatCompletion(
+        { messages: [{ role: 'user', content: 'Test' }] },
+        {
+          apiKey: 'explabs-ultra-secret-key-xyz',
+          fetchImpl: async () => new Response('invalid key: explabs-ultra-secret-key-xyz', { status: 401 }),
+        }
+      ),
+    (err: unknown) =>
+      err instanceof ExplabsUpstreamError &&
+      err.status === 502 &&
+      err.code === 'EXPLABS_AUTH_ERROR' &&
+      !err.message.includes('explabs-ultra-secret-key-xyz')
+  );
+});
+
+test('extractTicketDraftWithFallback wires Luna primary (text-only), falls back cleanly to Sarvam, and never invokes Gemini', async () => {
+  // 1. Luna primary succeeds -> Sarvam is never called
+  const calledUrls: string[] = [];
+  let lunaRequestBody = '';
+
+  const lunaOk = await extractTicketDraftWithFallback({
+    transcript: 'Turn 1 (Customer): Turn this silk saree into a blouse, keep the gold border',
+    spokenLanguageCode: 'en-IN',
+    ownerLanguage: 'en',
+    timezone: 'Asia/Kolkata',
+    capturedAt: FIXED_CAPTURE,
+    explabsApiKey: 'explabs-test-key',
+    sarvamApiKey: 'sarvam-test-key',
+    fetchImpl: async (input, init) => {
+      const url = String(input);
+      calledUrls.push(url);
+      lunaRequestBody = String(init?.body ?? '');
+      return new Response(
+        JSON.stringify({
+          model: 'gpt-6-luna',
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  translatedText:
+                    'Turn 1 (Customer): Turn this silk saree into a blouse, keep the gold border',
+                  detectedSpokenLanguageCode: 'en-IN',
+                  garment: 'Blouse',
+                  alteration: 'Stitch blouse from silk saree',
+                  measurement: '',
+                  unit: '',
+                  method: '',
+                  pickupDeadlineIso: '',
+                  pickupNeedsReview: false,
+                  pickupReviewQuote: '',
+                  preservedPhrases: ['silk saree', 'keep the gold border'],
+                  notes: 'Source material: silk saree',
+                  ambiguities: [],
+                  contradictions: [],
+                  optionalCustomerName: '',
+                  optionalOrderReference: '',
+                  optionalPhone: '',
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    },
+  });
+
+  assert.deepEqual(calledUrls, ['https://api.experientiallabs.ai/v1/chat/completions']);
+  assert.equal(lunaOk.fields.garment, 'Blouse');
+  assert.equal(lunaOk.fields.alteration, 'Stitch blouse from silk saree');
+  assert.ok(lunaOk.fields.preservedPhrases.includes('silk saree'));
+  assert.ok(lunaOk.fields.preservedPhrases.includes('keep the gold border'));
+  // Ensure only transcript text & timezone/capture context are sent (no audio, no auth tokens)
+  assert.equal(lunaRequestBody.includes('inlineData'), false);
+  assert.equal(lunaRequestBody.includes('firebase'), false);
+
+  // 2. Luna 502 failure -> falls back cleanly to Sarvam
+  const fallbackUrls: string[] = [];
+  const sarvamRecovered = await extractTicketDraftWithFallback({
+    transcript: 'Shorten kurta sleeves 1/4 inch, fold only, do not cut',
+    spokenLanguageCode: 'en-IN',
+    ownerLanguage: 'en',
+    timezone: 'Asia/Kolkata',
+    capturedAt: FIXED_CAPTURE,
+    explabsApiKey: 'explabs-test-key',
+    sarvamApiKey: 'sarvam-test-key',
+    fetchImpl: async (input) => {
+      const url = String(input);
+      fallbackUrls.push(url);
+      if (url.includes('experientiallabs.ai')) {
+        return new Response('gateway unavailable', { status: 502 });
+      }
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  garment: 'Kurta',
+                  alteration: 'Shorten sleeves',
+                  measurement: '1/4',
+                  unit: 'inch',
+                  method: 'Fold only, do not cut',
+                  pickupDeadlineIso: '',
+                  pickupNeedsReview: false,
+                  pickupReviewQuote: '',
+                  preservedPhrases: ['do not cut'],
+                  notes: 'Do not cut',
+                  ambiguities: [],
+                  contradictions: [],
+                  optionalCustomerName: '',
+                  optionalOrderReference: '',
+                  optionalPhone: '',
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    },
+  });
+  assert.equal(fallbackUrls[0], 'https://api.experientiallabs.ai/v1/chat/completions');
+  assert.ok(fallbackUrls[1]?.includes('sarvam.ai'));
+  assert.equal(sarvamRecovered.fields.garment, 'Kurta');
+  assert.equal(sarvamRecovered.fields.method, 'Fold only, do not cut');
+
+  // 3. Luna 502 + Sarvam 502 -> fails cleanly with 502 VoiceExtractUpstreamError for manual fallback (no Gemini call)
+  const bothFailedUrls: string[] = [];
+  await assert.rejects(
+    () =>
+      extractTicketDraftWithFallback({
+        transcript: 'Shorten trousers hem 1/2 inch, blind hem',
+        spokenLanguageCode: 'en-IN',
+        ownerLanguage: 'en',
+        timezone: 'Asia/Kolkata',
+        capturedAt: FIXED_CAPTURE,
+        explabsApiKey: 'explabs-test-key',
+        sarvamApiKey: 'sarvam-test-key',
+        fetchImpl: async (input) => {
+          bothFailedUrls.push(String(input));
+          return new Response('upstream error', { status: 502 });
+        },
+      }),
+    (err: unknown) => err instanceof VoiceExtractUpstreamError && err.status === 502
+  );
+  assert.equal(bothFailedUrls.length, 2);
+  assert.equal(bothFailedUrls.some((u) => /google|gemini/i.test(u)), false);
+
+  // 4. Security check: EXPLABS_API_KEY never referenced in client components or with NEXT_PUBLIC_
+  const newTicketClient = readProjectFile('components/NewTicketClient.tsx');
+  const voiceStage = readProjectFile('components/new-ticket/VoiceCaptureStage.tsx');
+  const envExample = readProjectFile('.env.example');
+  assert.equal(newTicketClient.includes('EXPLABS_API_KEY'), false);
+  assert.equal(voiceStage.includes('EXPLABS_API_KEY'), false);
+  assert.equal(envExample.includes('NEXT_PUBLIC_EXPLABS_API_KEY'), false);
+  assert.match(envExample, /^EXPLABS_API_KEY=/m);
+});
+
+test('normalization handles "this garment", ambiguous "40 cm short" with clear "30 cm width", and "silk saree into a blouse"', () => {
+  // 1. "this garment" is treated as unspecified (never accepted as a concrete garment)
+  assert.equal(isUnspecifiedGarmentValue('this garment'), true);
+  assert.equal(isUnspecifiedGarmentValue('Blouse'), false);
+
+  const vagueDraft = normalizeExtractedDraft(
+    {
+      garment: 'this garment',
+      alteration: 'Shorten hem',
+      measurement: '2',
+      unit: 'cm',
+      method: 'Fold only',
+    },
+    {
+      originalTranscript: 'Shorten this garment by 2 cm, fold only',
+      translatedText: 'Shorten this garment by 2 cm, fold only',
+      spokenLanguageCode: 'en-IN',
+      ownerLanguage: 'en',
+      wasTranslated: false,
+      timezone: 'Asia/Kolkata',
+      capturedAt: FIXED_CAPTURE,
+    }
+  );
+  assert.equal(vagueDraft.fields.garment, '');
+  assert.ok(vagueDraft.missingFields.includes('garment'));
+
+  // 2. "40 cm short" is flagged ambiguous while clearly stated "30 cm width" is retained
+  const ambiguousLengthDraft = normalizeExtractedDraft(
+    {
+      garment: 'Kurta',
+      alteration: 'Adjust length and width',
+      measurement: '40',
+      unit: 'cm',
+      method: '',
+      notes: '',
+      preservedPhrases: [],
+    },
+    {
+      originalTranscript: 'Make this kurta 40 cm short and 30 cm width',
+      translatedText: 'Make this kurta 40 cm short and 30 cm width',
+      spokenLanguageCode: 'en-IN',
+      ownerLanguage: 'en',
+      wasTranslated: false,
+      timezone: 'Asia/Kolkata',
+      capturedAt: FIXED_CAPTURE,
+    }
+  );
+  assert.equal(
+    ambiguousLengthDraft.fields.measurement,
+    '',
+    'Unclarified "40 cm short" must not be silently accepted as a confirmed measurement'
+  );
+  assert.ok(
+    ambiguousLengthDraft.ambiguities.some((msg) => /40 cm short/i.test(msg)),
+    'Must flag "40 cm short" as ambiguous'
+  );
+  assert.ok(
+    ambiguousLengthDraft.fields.preservedPhrases.some((p) => /30 cm width/i.test(p)),
+    'Clearly stated "30 cm width" must be preserved'
+  );
+  assert.match(ambiguousLengthDraft.fields.notes, /30 cm width/i);
+
+  // 3. "silk saree into a blouse" -> finished garment "Blouse", operation set, preserves silk saree & gold border
+  const sareeToBlouseDraft = normalizeExtractedDraft(
+    {
+      garment: 'silk saree',
+      alteration: '',
+      measurement: '',
+      unit: '',
+      method: '',
+      notes: '',
+      preservedPhrases: [],
+    },
+    {
+      originalTranscript: 'Turn this silk saree into a blouse and keep the gold border',
+      translatedText: 'Turn this silk saree into a blouse and keep the gold border',
+      spokenLanguageCode: 'en-IN',
+      ownerLanguage: 'en',
+      wasTranslated: false,
+      timezone: 'Asia/Kolkata',
+      capturedAt: FIXED_CAPTURE,
+    }
+  );
+  assert.equal(sareeToBlouseDraft.fields.garment, 'Blouse');
+  assert.match(sareeToBlouseDraft.fields.alteration, /stitch blouse from silk saree/i);
+  assert.ok(sareeToBlouseDraft.fields.preservedPhrases.some((p) => /silk saree/i.test(p)));
+  assert.ok(
+    sareeToBlouseDraft.fields.preservedPhrases.some((p) => /keep the gold border/i.test(p))
+  );
+});
+
+test('synthetic multi-turn intake sequence asks one prioritized question at a time, preserves details, and resets cleanly to a blank ticket', () => {
+  const dirty = new Set<MergeFieldKey>();
+  let draft = createBlankDraftState();
+
+  // Turn 1: "Use this silk saree; keep the gold border" -> garment stays empty, asks missing garment
+  const turn1Extracted = normalizeExtractedDraft(
+    {
+      garment: 'silk saree', // model mistakenly puts source fabric as garment; normalizer clears it
+      alteration: '',
+      measurement: '',
+      unit: '',
+      method: '',
+      notes: '',
+      preservedPhrases: [],
+    },
+    {
+      originalTranscript: 'Use this silk saree; keep the gold border',
+      translatedText: 'Use this silk saree; keep the gold border',
+      spokenLanguageCode: 'en-IN',
+      ownerLanguage: 'en',
+      wasTranslated: false,
+      timezone: 'Asia/Kolkata',
+      capturedAt: FIXED_CAPTURE,
+    }
+  );
+  assert.equal(turn1Extracted.fields.garment, '');
+  assert.ok(turn1Extracted.fields.preservedPhrases.some((p) => /silk saree/i.test(p)));
+  assert.ok(turn1Extracted.fields.preservedPhrases.some((p) => /keep the gold border/i.test(p)));
+
+  draft = recalculateDraftFromExtraction(draft, dirty, turn1Extracted).nextDraft;
+  const q1 = deriveNextIntakeQuestion({
+    draft,
+    extracted: turn1Extracted,
+    criticalConflicts: [],
+    turnsCount: 1,
+    dirtyFields: dirty,
+  });
+  assert.ok(q1, 'Should ask a prioritized question for missing garment');
+  assert.equal(q1.targetField, 'garment');
+
+  // Turn 2: Short reply "a blouse" -> populates garment immediately, asks next missing detail (alteration)
+  const step2 = applyTargetedAnswerToDraft(draft, q1.targetField, 'a blouse');
+  draft = step2.nextDraft;
+  for (const field of step2.updatedFields) dirty.add(field);
+  assert.equal(draft.garment, 'Blouse');
+  assert.ok(draft.preservedPhrases.some((p) => /keep the gold border/i.test(p)));
+
+  const q2 = deriveNextIntakeQuestion({
+    draft,
+    extracted: turn1Extracted,
+    criticalConflicts: [],
+    turnsCount: 2,
+    dirtyFields: dirty,
+  });
+  assert.ok(q2);
+  assert.equal(q2.targetField, 'alteration');
+
+  // Turn 3: Sleeve measurement reply -> populates alteration + 1/4 inch, asks missing method
+  const step3 = applyTargetedAnswerToDraft(
+    draft,
+    q2.targetField,
+    'shorten sleeves by quarter inch'
+  );
+  draft = step3.nextDraft;
+  for (const field of step3.updatedFields) dirty.add(field);
+  assert.equal(draft.alteration, 'Shorten sleeves by quarter inch');
+  assert.equal(draft.amount, '1/4');
+  assert.equal(draft.unit, 'inch');
+
+  const q3 = deriveNextIntakeQuestion({
+    draft,
+    extracted: turn1Extracted,
+    criticalConflicts: [],
+    turnsCount: 3,
+    dirtyFields: dirty,
+  });
+  assert.ok(q3);
+  assert.equal(q3.targetField, 'method');
+
+  // Turn 4: "fold only, do not cut" -> populates method, preserves "do not cut", zero remaining questions
+  const step4 = applyTargetedAnswerToDraft(draft, q3.targetField, 'fold only, do not cut');
+  draft = step4.nextDraft;
+  for (const field of step4.updatedFields) dirty.add(field);
+  assert.equal(draft.method, 'Fold only, do not cut');
+  assert.ok(draft.preservedPhrases.some((p) => /do not cut/i.test(p)));
+  assert.ok(draft.preservedPhrases.some((p) => /keep the gold border/i.test(p)));
+
+  // Optional pickup & customer reference stay optional — no question blocks review
+  assert.equal(draft.pickupDeadline, '');
+  assert.equal(draft.customerReference, '');
+  const q4 = deriveNextIntakeQuestion({
+    draft,
+    extracted: turn1Extracted,
+    criticalConflicts: [],
+    turnsCount: 4,
+    dirtyFields: dirty,
+  });
+  assert.equal(q4, null, 'No follow-up question should remain once 4 core details are filled');
+
+  // Combined turns transcript annotates answeredField cleanly without mutating verbatim originalText
+  const sampleTurns: DraftConversationTurn[] = [
+    {
+      id: 't1',
+      speaker: 'customer',
+      spokenLanguageCode: 'en-IN',
+      originalText: 'Use this silk saree; keep the gold border',
+      translatedText: 'Use this silk saree; keep the gold border',
+      wasTranslated: false,
+      capturedAt: FIXED_CAPTURE,
+      extractedSnapshot: null,
+    },
+    {
+      id: 't2',
+      speaker: 'customer',
+      spokenLanguageCode: 'en-IN',
+      originalText: 'a blouse',
+      translatedText: 'a blouse',
+      wasTranslated: false,
+      capturedAt: FIXED_CAPTURE,
+      extractedSnapshot: null,
+      answeredField: 'garment',
+    },
+  ];
+  const combined = buildCombinedTurnsTranscript(sampleTurns);
+  assert.match(combined.text, /Turn 2 \(Customer · Garment\): a blouse/);
+  assert.equal(sampleTurns[1]?.originalText, 'a blouse');
+
+  // New blank ticket starts cleanly empty and NewTicketClient enforces session + ID isolation
+  const freshBlank = createBlankDraftState();
+  assert.equal(freshBlank.garment, '');
+  assert.equal(freshBlank.alteration, '');
+  assert.equal(freshBlank.amount, '');
+  assert.equal(freshBlank.method, '');
+  assert.deepEqual(freshBlank.preservedPhrases, []);
+
+  const newTicketSource = readProjectFile('components/NewTicketClient.tsx');
+  assert.match(newTicketSource, /draftSessionIdRef\.current \+= 1/);
+  assert.match(newTicketSource, /clientTicketIdRef\.current = createIdempotentTicketId\(\)/);
+  assert.match(newTicketSource, /resetToBlankDraft\(\)/);
+});
+
+test('regression: "Use this silk saree to make a new garment. Keep the gold border." rejects generic garment placeholders, asks garment before amount, and lets "a blouse" override cleanly', () => {
+  // Generic placeholders must not count as a known garment
+  for (const placeholder of [
+    'new garment',
+    'a new garment',
+    'New garment',
+    'this garment',
+    'the garment',
+    'a garment',
+    'new outfit',
+    'a piece of clothing',
+    'new dress',
+    'a new dress',
+    'dress material',
+  ]) {
+    assert.equal(
+      isUnspecifiedGarmentValue(placeholder),
+      true,
+      `Expected "${placeholder}" to be treated as unspecified`
+    );
+  }
+
+  // Standalone real "dress" (and concrete garment types) must stay valid
+  for (const concrete of ['Dress', 'dress', 'a dress', 'Silk dress', 'Cotton dress', 'Blouse']) {
+    assert.equal(
+      isUnspecifiedGarmentValue(concrete),
+      false,
+      `Expected "${concrete}" to be retained as a concrete garment`
+    );
+  }
+  assert.equal(isGenericPlaceholderAlteration('Stitch new garment from silk saree'), true);
+  assert.equal(isGenericPlaceholderAlteration('Stitch blouse from silk saree'), false);
+  assert.equal(isGenericPlaceholderAlteration('Shorten sleeves'), false);
+
+  // 1. Initial turn with gateway-style candidate "New garment" / "Stitch new garment from silk saree"
+  const transcript = 'Use this silk saree to make a new garment. Keep the gold border.';
+  const normalizedInitial = normalizeExtractedDraft(
+    {
+      garment: 'New garment',
+      alteration: 'Stitch new garment from silk saree',
+      measurement: '',
+      unit: '',
+      method: '',
+      notes: '',
+      preservedPhrases: ['keep the gold border'],
+    },
+    {
+      originalTranscript: transcript,
+      translatedText: transcript,
+      spokenLanguageCode: 'en-IN',
+      ownerLanguage: 'en',
+      wasTranslated: false,
+      timezone: 'Asia/Kolkata',
+      capturedAt: FIXED_CAPTURE,
+    }
+  );
+
+  assert.equal(normalizedInitial.fields.garment, '', 'Must clear "New garment" placeholder');
+  assert.equal(
+    normalizedInitial.fields.alteration,
+    '',
+    'Must clear placeholder alteration "Stitch new garment from silk saree"'
+  );
+  assert.ok(normalizedInitial.missingFields.includes('garment'));
+  assert.ok(normalizedInitial.fields.preservedPhrases.some((p) => /silk saree/i.test(p)));
+  assert.ok(normalizedInitial.fields.preservedPhrases.some((p) => /keep the gold border/i.test(p)));
+  assert.match(normalizedInitial.fields.notes, /Source material: silk saree/i);
+
+  const dirty = new Set<MergeFieldKey>();
+  const initialRecalc = recalculateDraftFromExtraction(
+    createBlankDraftState(),
+    dirty,
+    normalizedInitial
+  );
+  let draft = initialRecalc.nextDraft;
+  assert.equal(draft.garment, '');
+  assert.equal(draft.alteration, '');
+  assert.match(draft.notes, /Source material: silk saree/i);
+  assert.ok(draft.preservedPhrases.some((p) => /keep the gold border/i.test(p)));
+
+  const initialQuestion = deriveNextIntakeQuestion({
+    draft,
+    extracted: normalizedInitial,
+    criticalConflicts: [],
+    turnsCount: 1,
+    dirtyFields: dirty,
+  });
+  assert.ok(initialQuestion, 'Should ask a follow-up question');
+  assert.equal(
+    initialQuestion.targetField,
+    'garment',
+    'Must ask for desired garment before measurement/amount'
+  );
+
+  // 2. Even if an effective draft already holds gateway-style "New garment" / "Stitch new garment from silk saree",
+  // deriveNextIntakeQuestion must still ask for garment and targeted reply "a blouse" must override cleanly.
+  const stalePlaceholderDraft: FormDraftState = {
+    ...draft,
+    garment: 'New garment',
+    alteration: 'Stitch new garment from silk saree',
+  };
+  const placeholderQuestion = deriveNextIntakeQuestion({
+    draft: stalePlaceholderDraft,
+    extracted: normalizedInitial,
+    criticalConflicts: [],
+    turnsCount: 1,
+    dirtyFields: new Set(),
+  });
+  assert.equal(placeholderQuestion?.targetField, 'garment');
+
+  const followUpFromPlaceholder = applyTargetedAnswerToDraft(
+    stalePlaceholderDraft,
+    'garment',
+    'a blouse'
+  );
+  assert.equal(followUpFromPlaceholder.nextDraft.garment, 'Blouse');
+  assert.equal(followUpFromPlaceholder.nextDraft.alteration, 'Stitch blouse from silk saree');
+  assert.match(followUpFromPlaceholder.nextDraft.notes, /Source material: silk saree/i);
+  assert.ok(
+    followUpFromPlaceholder.nextDraft.preservedPhrases.some((p) => /keep the gold border/i.test(p))
+  );
+
+  // 3. Follow-up effective draft logic from clean initial draft + "a blouse" + subsequent full-turn reconciliation
+  const followUpClean = applyTargetedAnswerToDraft(draft, initialQuestion.targetField, 'a blouse');
+  draft = followUpClean.nextDraft;
+  for (const f of followUpClean.updatedFields) dirty.add(f);
+  assert.equal(draft.garment, 'Blouse');
+
+  const followUpExtracted = normalizeExtractedDraft(
+    {
+      garment: 'Blouse',
+      alteration: 'Stitch blouse from silk saree',
+      measurement: '',
+      unit: '',
+      method: '',
+      notes: 'Source material: silk saree',
+      preservedPhrases: ['silk saree', 'keep the gold border'],
+    },
+    {
+      originalTranscript:
+        'Turn 1 (Customer): Use this silk saree to make a new garment. Keep the gold border.\nTurn 2 (Customer · Garment): a blouse',
+      translatedText:
+        'Turn 1 (Customer): Use this silk saree to make a new garment. Keep the gold border.\nTurn 2 (Customer · Garment): a blouse',
+      spokenLanguageCode: 'en-IN',
+      ownerLanguage: 'en',
+      wasTranslated: false,
+      timezone: 'Asia/Kolkata',
+      capturedAt: FIXED_CAPTURE,
+    }
+  );
+  const reconciledAfterFollowUp = recalculateDraftFromExtraction(draft, dirty, followUpExtracted);
+  assert.equal(reconciledAfterFollowUp.nextDraft.garment, 'Blouse');
+  assert.equal(reconciledAfterFollowUp.nextDraft.alteration, 'Stitch blouse from silk saree');
+  assert.equal(reconciledAfterFollowUp.manualConflicts.length, 0);
+  assert.match(reconciledAfterFollowUp.nextDraft.notes, /Source material: silk saree/i);
+  assert.ok(
+    reconciledAfterFollowUp.nextDraft.preservedPhrases.some((p) => /keep the gold border/i.test(p))
+  );
+
+  // 4. Real manual edits (and standalone "Dress") remain intact during reconciliation
+  const manualDirty = new Set<MergeFieldKey>(['garment']);
+  const manualDressDraft: FormDraftState = {
+    ...createBlankDraftState(),
+    garment: 'Dress',
+  };
+  const manualRecalc = recalculateDraftFromExtraction(
+    manualDressDraft,
+    manualDirty,
+    normalizedInitial
+  );
+  assert.equal(manualRecalc.nextDraft.garment, 'Dress', 'Real manual garment edit must be preserved');
+  assert.equal(manualRecalc.manualConflicts.length, 0);
+
+  // Standalone "Dress" extraction from explicit dress instruction is retained
+  const realDressExtracted = normalizeExtractedDraft(
+    {
+      garment: 'Dress',
+      alteration: 'Shorten hem',
+      measurement: '2',
+      unit: 'cm',
+      method: 'Fold only',
+    },
+    {
+      originalTranscript: 'Shorten this dress hem by 2 cm, fold only',
+      translatedText: 'Shorten this dress hem by 2 cm, fold only',
+      spokenLanguageCode: 'en-IN',
+      ownerLanguage: 'en',
+      wasTranslated: false,
+      timezone: 'Asia/Kolkata',
+      capturedAt: FIXED_CAPTURE,
+    }
+  );
+  assert.equal(realDressExtracted.fields.garment, 'Dress');
+});
+
+test('regression: quarter inch vs 1/4 raises zero false conflicts, unit mismatches stay distinct, and Keep phrases collapse punctuation duplicates', () => {
+  // 1. Measurement equivalence & strict unit safety
+  assert.equal(areMeasurementsEquivalent('1/4', 'inch', 'quarter inch', ''), true);
+  assert.equal(areMeasurementsEquivalent('0.25', 'inch', '1/4', 'inches'), true);
+  assert.equal(areMeasurementsEquivalent('9.5', 'inch', '9½', 'inches'), true);
+  assert.equal(areMeasurementsEquivalent('1/4', 'cm', '1/4', 'inch'), false);
+  assert.equal(areMeasurementsEquivalent('quarter inch', '', '1/4', 'cm'), false);
+  assert.equal(areMeasurementsEquivalent('1/2', 'inch', '1/4', 'inch'), false);
+  assert.equal(parseComparableMeasurement('quarter inch')?.canonicalAmount, '1/4');
+  assert.equal(parseComparableMeasurement('quarter inch')?.unit, 'inch');
+  assert.equal(cleanPreservedPhrase('Keep the gold border.'), 'Keep the gold border');
+
+  // 2. Reproduced live flow: Turn 1 with punctuation-variant Keep phrases -> single deduplicated entry
+  const dirty = new Set<MergeFieldKey>(); // targeted replies must NOT mark fields dirty
+  const turn1Text = 'Use this silk saree to make a new garment. Keep the gold border.';
+  const turn1Extracted = normalizeExtractedDraft(
+    {
+      garment: 'New garment',
+      alteration: 'Stitch new garment from silk saree',
+      measurement: '',
+      unit: '',
+      method: '',
+      notes: '',
+      preservedPhrases: ['Keep the gold border.', 'Keep the gold border'],
+    },
+    {
+      originalTranscript: turn1Text,
+      translatedText: turn1Text,
+      spokenLanguageCode: 'en-IN',
+      ownerLanguage: 'en',
+      wasTranslated: false,
+      timezone: 'Asia/Kolkata',
+      capturedAt: FIXED_CAPTURE,
+    }
+  );
+  const goldBorderEntries = turn1Extracted.fields.preservedPhrases.filter((p) =>
+    /gold border/i.test(p)
+  );
+  assert.equal(
+    goldBorderEntries.length,
+    1,
+    'Punctuation-only duplicate "Keep the gold border." / "Keep the gold border" must collapse to 1'
+  );
+  assert.equal(goldBorderEntries[0], 'Keep the gold border');
+  assert.equal(turn1Extracted.fields.garment, '');
+
+  const turn1: DraftConversationTurn = {
+    id: 't1',
+    speaker: 'customer',
+    spokenLanguageCode: 'en-IN',
+    originalText: turn1Text,
+    translatedText: turn1Text,
+    wasTranslated: false,
+    capturedAt: FIXED_CAPTURE,
+    extractedSnapshot: createTurnSnapshotFromDraft(turn1Extracted),
+  };
+
+  let draft = recalculateDraftFromExtraction(createBlankDraftState(), dirty, turn1Extracted, {
+    turns: [turn1],
+  }).nextDraft;
+
+  // 3. Turn 2: targeted "a blouse" (no dirty mark)
+  const step2 = applyTargetedAnswerToDraft(draft, 'garment', 'a blouse');
+  draft = step2.nextDraft;
+  assert.equal(draft.garment, 'Blouse');
+  const turn2: DraftConversationTurn = {
+    id: 't2',
+    speaker: 'customer',
+    spokenLanguageCode: 'en-IN',
+    originalText: 'a blouse',
+    translatedText: 'a blouse',
+    wasTranslated: false,
+    capturedAt: FIXED_CAPTURE,
+    extractedSnapshot: null,
+    answeredField: 'garment',
+  };
+
+  // 4. Turn 3: targeted "quarter inch" -> sets 1/4 inch immediately, NOT dirty
+  const step3 = applyTargetedAnswerToDraft(draft, 'amount', 'quarter inch');
+  draft = step3.nextDraft;
+  assert.equal(draft.amount, '1/4');
+  assert.equal(draft.unit, 'inch');
+
+  const turn3: DraftConversationTurn = {
+    id: 't3',
+    speaker: 'customer',
+    spokenLanguageCode: 'en-IN',
+    originalText: 'quarter inch',
+    translatedText: 'quarter inch',
+    wasTranslated: false,
+    capturedAt: FIXED_CAPTURE,
+    extractedSnapshot: {
+      garment: '',
+      alteration: '',
+      measurement: 'quarter inch',
+      unit: '',
+      method: '',
+      pickupDeadline: '',
+      notes: '',
+      preservedPhrases: [],
+    },
+    answeredField: 'amount',
+  };
+
+  // 5. Extraction returns "quarter inch" (and also verify "0.25" + "inch") -> ZERO conflicts, advances to method
+  const combinedExtracted = normalizeExtractedDraft(
+    {
+      garment: 'Blouse',
+      alteration: 'Stitch blouse from silk saree',
+      measurement: 'quarter inch',
+      unit: '',
+      method: '',
+      notes: 'Source material: silk saree',
+      preservedPhrases: ['Keep the gold border.', 'silk saree'],
+    },
+    {
+      originalTranscript: buildCombinedTurnsTranscript([turn1, turn2, turn3]).text,
+      translatedText: buildCombinedTurnsTranscript([turn1, turn2, turn3]).text,
+      spokenLanguageCode: 'en-IN',
+      ownerLanguage: 'en',
+      wasTranslated: false,
+      timezone: 'Asia/Kolkata',
+      capturedAt: FIXED_CAPTURE,
+    }
+  );
+  assert.equal(combinedExtracted.fields.measurement, '1/4');
+  assert.equal(combinedExtracted.fields.unit, 'inch');
+
+  const recalc = recalculateDraftFromExtraction(draft, dirty, combinedExtracted, {
+    turns: [turn1, turn2, turn3],
+  });
+  assert.equal(recalc.manualConflicts.length, 0, 'Must never raise false manual conflict for targeted reply');
+  assert.equal(recalc.nextDraft.amount, '1/4');
+  assert.equal(recalc.nextDraft.unit, 'inch');
+  assert.equal(
+    recalc.nextDraft.preservedPhrases.filter((p) => /gold border/i.test(p)).length,
+    1
+  );
+
+  const critical = detectCriticalConflicts({
+    turns: [turn1, turn2, turn3],
+    extracted: combinedExtracted,
+    manualConflicts: recalc.manualConflicts,
+  });
+  assert.equal(critical.length, 0, 'Equivalent measurements across turns must not raise conflict');
+
+  const nextQ = deriveNextIntakeQuestion({
+    draft: recalc.nextDraft,
+    extracted: combinedExtracted,
+    criticalConflicts: critical,
+    turnsCount: 3,
+    dirtyFields: dirty,
+  });
+  assert.ok(nextQ, 'Should advance cleanly to next missing question');
+  assert.equal(nextQ.targetField, 'method', 'Must advance to method after amount is answered');
+
+  // 6. Even if user DID manually edit amount to "1/4" (dirty), equivalent "quarter inch" / "0.25" raises 0 conflicts,
+  // while a REAL manual difference ("1/2 inch" vs "1/4 inch") or unit mismatch ("1/4 cm" vs "1/4 inch") STILL conflicts!
+  const manualDirty = new Set<MergeFieldKey>(['amount']);
+  const rawEquivalentExtracted = {
+    ...combinedExtracted,
+    fields: { ...combinedExtracted.fields, measurement: 'quarter inch', unit: '' },
+  };
+  const manualEqRecalc = recalculateDraftFromExtraction(
+    { ...recalc.nextDraft, amount: '1/4', unit: 'inch' },
+    manualDirty,
+    rawEquivalentExtracted
+  );
+  assert.equal(manualEqRecalc.manualConflicts.length, 0);
+
+  const manualDiffRecalc = recalculateDraftFromExtraction(
+    { ...recalc.nextDraft, amount: '1/2', unit: 'inch' },
+    manualDirty,
+    combinedExtracted
+  );
+  assert.equal(manualDiffRecalc.manualConflicts.length, 1);
+  assert.equal(manualDiffRecalc.manualConflicts[0]?.field, 'amount');
+
+  const unitDiffRecalc = recalculateDraftFromExtraction(
+    { ...recalc.nextDraft, amount: '1/4', unit: 'cm' },
+    manualDirty,
+    combinedExtracted
+  );
+  assert.equal(unitDiffRecalc.manualConflicts.length, 1);
+  assert.equal(unitDiffRecalc.manualConflicts[0]?.field, 'amount');
+
+  // 7. Localized Tamil follow-up question matches ownerLanguage='ta'
+  const tamilQuestion = deriveNextIntakeQuestion({
+    draft: recalc.nextDraft,
+    extracted: combinedExtracted,
+    criticalConflicts: [],
+    turnsCount: 3,
+    dirtyFields: dirty,
+    ownerLanguage: 'ta',
+  });
+  assert.ok(tamilQuestion);
+  assert.equal(tamilQuestion.targetField, 'method');
+  assert.match(tamilQuestion.question, /[\u0B80-\u0BFF]/);
+});
+
+
+
 
 

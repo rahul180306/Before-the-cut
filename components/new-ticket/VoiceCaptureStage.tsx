@@ -1,7 +1,7 @@
 "use client";
 
 
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
@@ -14,9 +14,11 @@ import {
   RotateCcw,
   Square,
   Trash2,
+  Volume2,
+  VolumeX,
   X,
 } from 'lucide-react';
-import { formatShopTimestamp } from '@/lib/types';
+import { formatShopTimestamp, type SupportedLanguage } from '@/lib/types';
 import {
   formatSpeakerLabel,
   getLanguageDisplayLabel,
@@ -25,7 +27,11 @@ import {
   SUPPORTED_STT_LANGUAGES,
   type DraftConversationTurn,
   type DraftTurnSpeaker,
+  type IntakeFollowUpQuestion,
+  type IntakeQuestionTarget,
+  type MicIssueState,
   type SarvamSttLanguageCode,
+  type VoiceApiErrorKind,
 } from '@/lib/voice-intake';
 import { AudioWaveform } from './AudioWaveform';
 import { GoldPin } from '@/components/queue/QueueBits';
@@ -39,6 +45,16 @@ export type DraftSyncStatus =
   | 'needs-manual-review'
   | 'error';
 
+export interface DraftPreviewSummary {
+  garment: string;
+  alteration: string;
+  amount: string;
+  unitDisplay: string;
+  method: string;
+  notes: string;
+  preservedPhrases: string[];
+}
+
 export interface VoiceCaptureStageProps {
   isGuest?: boolean;
   onLoadGuestSample?: () => void;
@@ -50,13 +66,19 @@ export interface VoiceCaptureStageProps {
   elapsedSeconds: number;
   activeStream: MediaStream | null;
   micUnavailableReason: string | null;
+  micIssue?: MicIssueState | null;
   voiceError: string | null;
+  voiceErrorKind?: VoiceApiErrorKind | null;
   voiceNotice: string | null;
   draftSyncStatus: DraftSyncStatus;
   combinedTranscriptLength: number;
   turns: DraftConversationTurn[];
   timezone: string;
+  ownerLanguage?: SupportedLanguage;
   canReview: boolean;
+  draftPreview?: DraftPreviewSummary;
+  activeQuestion?: IntakeFollowUpQuestion | null;
+  onAnswerQuestion?: (answer: string, targetField: IntakeQuestionTarget) => void;
   onStartRecording: () => void;
   onStopRecording: () => void;
   onCancelRecording: () => void;
@@ -85,13 +107,19 @@ export function VoiceCaptureStage({
   elapsedSeconds,
   activeStream,
   micUnavailableReason,
+  micIssue = null,
   voiceError,
+  voiceErrorKind = null,
   voiceNotice,
   draftSyncStatus,
   combinedTranscriptLength,
   turns,
   timezone,
+  ownerLanguage = 'en',
   canReview,
+  draftPreview,
+  activeQuestion = null,
+  onAnswerQuestion,
   onStartRecording,
   onStopRecording,
   onCancelRecording,
@@ -105,13 +133,87 @@ export function VoiceCaptureStage({
 }: VoiceCaptureStageProps) {
   const [composerOpen, setComposerOpen] = useState(false);
   const [composerText, setComposerText] = useState('');
+  const [questionReply, setQuestionReply] = useState('');
   const [editingTurnId, setEditingTurnId] = useState<string | null>(null);
   const [editingText, setEditingText] = useState('');
+  const [speechSupported, setSpeechSupported] = useState(false);
+  const [isSpeakingQuestion, setIsSpeakingQuestion] = useState(false);
+
+  // Detect browser Web Speech synthesis only after mount to avoid SSR hydration mismatches
+  useEffect(() => {
+    const supported =
+      typeof window !== 'undefined' &&
+      'speechSynthesis' in window &&
+      typeof window.SpeechSynthesisUtterance !== 'undefined';
+    if (!supported) return;
+    const id = window.setTimeout(() => setSpeechSupported(true), 0);
+    return () => window.clearTimeout(id);
+  }, []);
+
+  // Cancel any active speech synthesis when the follow-up question changes or component unmounts
+  useEffect(() => {
+    return () => {
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        try {
+          window.speechSynthesis.cancel();
+        } catch {
+          // Ignore browser speechSynthesis teardown errors
+        }
+      }
+      setIsSpeakingQuestion(false);
+    };
+  }, [activeQuestion?.id]);
+
+  const handleToggleReadQuestion = useCallback(() => {
+    if (
+      !speechSupported ||
+      !activeQuestion ||
+      typeof window === 'undefined' ||
+      !('speechSynthesis' in window) ||
+      typeof window.SpeechSynthesisUtterance === 'undefined'
+    ) {
+      return;
+    }
+
+    try {
+      if (isSpeakingQuestion) {
+        window.speechSynthesis.cancel();
+        setIsSpeakingQuestion(false);
+        return;
+      }
+
+      window.speechSynthesis.cancel();
+      const utterance = new window.SpeechSynthesisUtterance(activeQuestion.question);
+      utterance.lang = ownerLanguage === 'ta' ? 'ta-IN' : 'en-IN';
+      utterance.onend = () => setIsSpeakingQuestion(false);
+      utterance.onerror = () => setIsSpeakingQuestion(false);
+      setIsSpeakingQuestion(true);
+      window.speechSynthesis.speak(utterance);
+    } catch {
+      setIsSpeakingQuestion(false);
+    }
+  }, [activeQuestion, isSpeakingQuestion, ownerLanguage, speechSupported]);
 
   const isRecording = recordingState === 'recording';
   const isTranscribing = recordingState === 'transcribing';
   const hasTurns = turns.length > 0;
   const exceedsLimit = combinedTranscriptLength > MAX_TRANSCRIPT_CHARS;
+
+  const filledCoreCount = draftPreview
+    ? [
+        draftPreview.garment.trim(),
+        draftPreview.alteration.trim(),
+        draftPreview.amount.trim(),
+        draftPreview.method.trim(),
+      ].filter(Boolean).length
+    : 0;
+
+  const hasPartialDraft = Boolean(
+    draftPreview &&
+      (filledCoreCount > 0 ||
+        draftPreview.notes.trim() ||
+        draftPreview.preservedPhrases.length > 0)
+  );
 
   const handleSubmitComposer = (e: React.FormEvent) => {
     e.preventDefault();
@@ -120,6 +222,14 @@ export function VoiceCaptureStage({
     onAddTextTurn(trimmed);
     setComposerText('');
     setComposerOpen(false);
+  };
+
+  const handleSubmitQuestionReply = (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = questionReply.trim();
+    if (!trimmed || !activeQuestion || !onAnswerQuestion) return;
+    onAnswerQuestion(trimmed, activeQuestion.targetField);
+    setQuestionReply('');
   };
 
   const beginEditTurn = (turn: DraftConversationTurn) => {
@@ -135,6 +245,10 @@ export function VoiceCaptureStage({
     setEditingText('');
   };
 
+  const effectiveMicMessage = micIssue?.message ?? micUnavailableReason;
+  const effectiveMicTitle =
+    micIssue?.title ?? 'Microphone is not available right now';
+
   const statusLabel = isGuest
     ? 'Guest demo · Voice requires sign-in'
     : isRecording
@@ -143,9 +257,13 @@ export function VoiceCaptureStage({
         ? 'Transcribing clip…'
         : draftSyncStatus === 'checking'
           ? 'Checking latest turns…'
-          : micUnavailableReason
-            ? 'Microphone unavailable'
-            : `Ready · ${formatSpeakerLabel(speaker)}`;
+          : effectiveMicMessage
+            ? micIssue?.kind === 'embedded-frame'
+              ? 'Mic blocked by preview frame'
+              : 'Microphone unavailable'
+            : voiceErrorKind === 'not-configured'
+              ? 'Server voice setup needed'
+              : `Ready · ${formatSpeakerLabel(speaker)}`;
 
   const renderSpeakerAndLanguage = (compact = false) => (
     <div
@@ -301,17 +419,22 @@ export function VoiceCaptureStage({
             )}
           </div>
         </div>
-      ) : micUnavailableReason ? (
+      ) : effectiveMicMessage ? (
         <div
           role="alert"
           className="w-full rounded-[12px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-cream-card)] p-4 text-left space-y-3 fx-editorial-shadow-xs"
         >
           <p className="text-sm font-bold text-[var(--fx-ink)]">
-            Microphone is not available right now
+            {effectiveMicTitle}
           </p>
           <p className="text-xs sm:text-sm leading-relaxed text-[var(--fx-ink-muted)]">
-            {micUnavailableReason}
+            {effectiveMicMessage}
           </p>
+          {micIssue?.kind === 'embedded-frame' && (
+            <p className="rounded-[8px] border border-[var(--fx-ink-line)] bg-[var(--fx-cream)] px-3 py-2 text-xs font-semibold text-[var(--fx-ink)]">
+              Tip: Open this app directly in a standalone HTTPS browser tab to record with your device microphone.
+            </p>
+          )}
           <div className="flex flex-wrap items-center gap-2.5 pt-1">
             <button
               type="button"
@@ -328,14 +451,16 @@ export function VoiceCaptureStage({
               <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
               <span>Paste or dictate</span>
             </button>
-            <button
-              type="button"
-              onClick={onRetryMic}
-              className="fx-focus inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-[8px] border border-[var(--fx-ink)]/30 bg-[var(--fx-cream)] px-3.5 py-2 text-sm font-semibold text-[var(--fx-ink)] hover:border-[var(--fx-ink)]"
-            >
-              <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Try mic again</span>
-            </button>
+            {(!micIssue || micIssue.canRetryMic) && (
+              <button
+                type="button"
+                onClick={onRetryMic}
+                className="fx-focus inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-[8px] border border-[var(--fx-ink)]/30 bg-[var(--fx-cream)] px-3.5 py-2 text-sm font-semibold text-[var(--fx-ink)] hover:border-[var(--fx-ink)]"
+              >
+                <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Try mic again</span>
+              </button>
+            )}
           </div>
         </div>
       ) : (
@@ -482,13 +607,207 @@ export function VoiceCaptureStage({
     </div>
   );
 
+  const renderDraftProgressAndQuestion = () => {
+    if (!draftPreview || (!hasTurns && !hasPartialDraft)) return null;
+
+    const amountDisplay = draftPreview.amount.trim()
+      ? draftPreview.unitDisplay.trim()
+        ? `${draftPreview.amount.trim()} ${draftPreview.unitDisplay.trim()}`
+        : draftPreview.amount.trim()
+      : '';
+
+    const coreItems = [
+      { label: 'Garment', value: draftPreview.garment.trim() },
+      { label: 'Alteration', value: draftPreview.alteration.trim() },
+      { label: 'Amount', value: amountDisplay },
+      { label: 'Method', value: draftPreview.method.trim() },
+    ];
+
+    return (
+      <div className="space-y-3 mb-3.5">
+        {/* Compact live draft readout card */}
+        <section
+          aria-label="Live ticket draft summary"
+          className="rounded-[10px] border-[1.5px] border-[var(--fx-ink)]/85 bg-[var(--fx-cream-card)] p-3.5 space-y-2.5"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <span
+                className={`inline-flex items-center rounded-[5px] border border-[var(--fx-ink)] px-2 py-0.5 text-[11px] font-extrabold tabular-nums ${
+                  filledCoreCount === 4
+                    ? 'bg-[var(--fx-gold)] text-[var(--fx-ink)]'
+                    : 'bg-[var(--fx-lilac)] text-[var(--fx-lilac-ink)]'
+                }`}
+              >
+                {filledCoreCount}/4 core details
+              </span>
+              <span className="text-xs font-semibold text-[var(--fx-ink-muted)]">
+                {filledCoreCount === 4
+                  ? 'Ready for review'
+                  : 'Contact & pickup stay optional'}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={onSwitchToManual}
+              className="fx-focus inline-flex items-center gap-1 rounded-[6px] border border-[var(--fx-ink)]/30 bg-[var(--fx-cream)] px-2.5 py-1 text-xs font-bold text-[var(--fx-ink)] hover:border-[var(--fx-ink)]"
+            >
+              <Pencil className="h-3 w-3" aria-hidden="true" />
+              <span>Edit fields</span>
+            </button>
+          </div>
+
+          <dl className="grid grid-cols-2 gap-2 text-left">
+            {coreItems.map((item) => (
+              <div
+                key={item.label}
+                className="rounded-[7px] border border-[var(--fx-ink-line)] bg-[var(--fx-cream)] px-2.5 py-1.5"
+              >
+                <dt className="text-[10px] font-extrabold uppercase tracking-[0.06em] text-[var(--fx-ink-muted)]">
+                  {item.label}
+                </dt>
+                <dd
+                  className={`mt-0.5 truncate text-xs sm:text-[13px] font-bold ${
+                    item.value ? 'text-[var(--fx-ink)]' : 'text-[var(--fx-ink-muted)]/70 italic'
+                  }`}
+                >
+                  {item.value || 'Needed'}
+                </dd>
+              </div>
+            ))}
+          </dl>
+
+          {draftPreview.preservedPhrases.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+              <span className="text-[10px] font-extrabold uppercase tracking-[0.05em] text-[var(--fx-ink-muted)]">
+                Keep:
+              </span>
+              {draftPreview.preservedPhrases.map((phrase) => (
+                <span
+                  key={phrase}
+                  className="inline-flex items-center rounded-[5px] border border-[var(--fx-ink)]/25 bg-[var(--fx-gold)]/35 px-2 py-0.5 text-[11px] font-bold text-[var(--fx-ink)]"
+                >
+                  &ldquo;{phrase}&rdquo;
+                </span>
+              ))}
+            </div>
+          )}
+        </section>
+
+        {/* Single prioritized follow-up question card (derived from validated draft, zero extra LLM call) */}
+        {activeQuestion && onAnswerQuestion && draftSyncStatus !== 'checking' && (
+          <section
+            aria-label={`Follow-up question for ${activeQuestion.fieldLabel}`}
+            className="rounded-[10px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-cream-card)] p-3.5 space-y-2.5 fx-editorial-shadow-xs"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span
+                className={`inline-flex items-center rounded-[5px] border border-[var(--fx-ink)] px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-[0.06em] ${
+                  activeQuestion.reason === 'missing'
+                    ? 'bg-[var(--fx-gold)] text-[var(--fx-ink)]'
+                    : 'bg-amber-100 text-amber-950'
+                }`}
+              >
+                {activeQuestion.reason === 'missing'
+                  ? `Next · ${activeQuestion.fieldLabel}`
+                  : `Clarify · ${activeQuestion.fieldLabel}`}
+              </span>
+              <div className="flex items-center gap-2">
+                {speechSupported && (
+                  <button
+                    type="button"
+                    onClick={handleToggleReadQuestion}
+                    aria-pressed={isSpeakingQuestion}
+                    aria-label={
+                      isSpeakingQuestion ? 'Stop reading question aloud' : 'Read question aloud'
+                    }
+                    className="fx-focus inline-flex min-h-[30px] items-center gap-1 rounded-[6px] border border-[var(--fx-ink)]/30 bg-[var(--fx-cream)] px-2 py-0.5 text-[11px] font-bold text-[var(--fx-ink)] hover:border-[var(--fx-ink)] hover:bg-[var(--fx-lilac)]/35"
+                  >
+                    {isSpeakingQuestion ? (
+                      <>
+                        <VolumeX className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Stop</span>
+                      </>
+                    ) : (
+                      <>
+                        <Volume2 className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Read aloud</span>
+                      </>
+                    )}
+                  </button>
+                )}
+                {!isGuest && !effectiveMicMessage && (
+                  <span className="text-[11px] font-medium text-[var(--fx-ink-muted)]">
+                    Record below or type reply
+                  </span>
+                )}
+              </div>
+            </div>
+
+            <p className="text-sm font-bold leading-snug text-[var(--fx-ink)]">
+              {activeQuestion.question}
+            </p>
+
+            {activeQuestion.quickHints.length > 0 && (
+              <div className="flex flex-wrap gap-1.5">
+                {activeQuestion.quickHints.map((hint) => (
+                  <button
+                    key={hint}
+                    type="button"
+                    disabled={isRecording || isTranscribing}
+                    onClick={() => {
+                      onAnswerQuestion(hint, activeQuestion.targetField);
+                      setQuestionReply('');
+                    }}
+                    className="fx-focus inline-flex min-h-[32px] items-center rounded-[6px] border border-[var(--fx-ink)]/35 bg-[var(--fx-cream)] px-2.5 py-1 text-xs font-semibold text-[var(--fx-ink)] hover:border-[var(--fx-ink)] hover:bg-[var(--fx-lilac)]/45 disabled:opacity-50"
+                  >
+                    {hint}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            <form onSubmit={handleSubmitQuestionReply} className="flex items-center gap-2">
+              <label htmlFor="intake-followup-answer" className="sr-only">
+                Answer for {activeQuestion.fieldLabel}
+              </label>
+              <input
+                id="intake-followup-answer"
+                type="text"
+                maxLength={240}
+                value={questionReply}
+                onChange={(e) => setQuestionReply(e.target.value)}
+                placeholder={activeQuestion.placeholder}
+                disabled={isRecording || isTranscribing}
+                className="fx-focus min-h-[40px] flex-1 rounded-[8px] border-[1.5px] border-[var(--fx-ink)]/60 bg-white px-3 py-1.5 text-sm font-medium text-[var(--fx-ink)] placeholder:text-[var(--fx-ink-muted)]/60 focus:border-[var(--fx-ink)] disabled:opacity-60"
+              />
+              <button
+                type="submit"
+                disabled={!questionReply.trim() || isRecording || isTranscribing}
+                className="fx-focus inline-flex min-h-[40px] shrink-0 items-center justify-center gap-1 rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-ink)] px-3.5 py-1.5 text-xs sm:text-sm font-bold text-[var(--fx-cream)] hover:bg-[#2A2724] disabled:opacity-45"
+              >
+                <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Add</span>
+              </button>
+            </form>
+          </section>
+        )}
+      </div>
+    );
+  };
+
   return (
     <div className="flex flex-1 min-h-0 flex-col overflow-hidden">
       {/* Main middle workspace: empty = centered stage; turns exist = responsive split / compact header + scrollable turns */}
       {!hasTurns ? (
         <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-4 py-4 sm:px-8 lg:px-12">
-          <div className="mx-auto flex min-h-full max-w-[1440px] flex-col items-center justify-center">
+          <div className="mx-auto flex min-h-full max-w-[1440px] flex-col items-center justify-center gap-4">
             {renderRecorderStage()}
+            {hasPartialDraft && (
+              <div className="w-full max-w-2xl">
+                {renderDraftProgressAndQuestion()}
+              </div>
+            )}
           </div>
         </div>
       ) : (
@@ -555,6 +874,7 @@ export function VoiceCaptureStage({
             </div>
 
             <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-4 py-3 sm:px-6 sm:py-4">
+              {renderDraftProgressAndQuestion()}
               {renderConversationList()}
             </div>
           </div>
@@ -614,11 +934,26 @@ export function VoiceCaptureStage({
             {voiceError ? (
               <div
                 role="alert"
-                className="flex flex-wrap items-center justify-between gap-2 rounded-[8px] border-[1.5px] border-red-700 bg-red-50 px-3.5 py-2 text-xs sm:text-sm font-semibold text-red-900"
+                className={`flex flex-wrap items-center justify-between gap-2 rounded-[8px] border-[1.5px] px-3.5 py-2 text-xs sm:text-sm font-semibold ${
+                  voiceErrorKind === 'not-configured' || voiceErrorKind === 'no-speech'
+                    ? 'border-amber-700 bg-amber-50 text-amber-950'
+                    : 'border-red-700 bg-red-50 text-red-900'
+                }`}
               >
-                <span className="flex-1 min-w-[200px]">{voiceError}</span>
+                <span className="flex-1 min-w-[200px]">
+                  {voiceErrorKind === 'not-configured' && (
+                    <span className="font-extrabold">Server setup needed: </span>
+                  )}
+                  {voiceErrorKind === 'auth' && (
+                    <span className="font-extrabold">Sign-in required: </span>
+                  )}
+                  {voiceError}
+                </span>
                 <div className="flex items-center gap-2 shrink-0">
-                  {hasTurns && draftSyncStatus === 'error' ? (
+                  {hasTurns &&
+                  draftSyncStatus === 'error' &&
+                  voiceErrorKind !== 'not-configured' &&
+                  voiceErrorKind !== 'auth' ? (
                     <button
                       type="button"
                       onClick={onRetryLastSync}
@@ -628,11 +963,17 @@ export function VoiceCaptureStage({
                       <span>Retry check</span>
                     </button>
                   ) : (
-                    !micUnavailableReason && (
+                    !effectiveMicMessage &&
+                    voiceErrorKind !== 'not-configured' &&
+                    voiceErrorKind !== 'auth' && (
                       <button
                         type="button"
                         onClick={onStartRecording}
-                        className="fx-focus inline-flex min-h-[36px] items-center gap-1 rounded-[6px] border border-red-700 bg-white px-2.5 py-1 text-xs font-bold text-red-950 hover:bg-red-100"
+                        className={`fx-focus inline-flex min-h-[36px] items-center gap-1 rounded-[6px] border bg-white px-2.5 py-1 text-xs font-bold ${
+                          voiceErrorKind === 'no-speech'
+                            ? 'border-amber-700 text-amber-950 hover:bg-amber-100'
+                            : 'border-red-700 text-red-950 hover:bg-red-100'
+                        }`}
                       >
                         <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
                         <span>Try again</span>

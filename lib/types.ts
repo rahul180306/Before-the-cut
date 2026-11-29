@@ -4,7 +4,13 @@ export type TicketStatus =
   | 'Draft'
   | 'Awaiting confirmation'
   | 'Ready for work'
-  | 'Completed';
+  | 'Completed'
+  | 'Cancelled';
+
+export type CancellableTicketStatus =
+  | 'Draft'
+  | 'Awaiting confirmation'
+  | 'Ready for work';
 
 export type RevisionStatus =
   | 'Draft'
@@ -63,6 +69,13 @@ export interface TicketRecord {
   pickupDeadline: string;
   createdAt: string;
   updatedAt: string;
+  completedAt?: string;
+  reopenedAt?: string;
+  cancelledAt?: string;
+  cancelReason?: string;
+  cancelledFromStatus?: CancellableTicketStatus;
+  restoredAt?: string;
+  importedFromGuestId?: string;
 }
 
 export interface TicketRevisionRecord {
@@ -115,6 +128,23 @@ export class StaleRevisionError extends Error {
     this.name = 'StaleRevisionError';
     this.attemptedRevisionNumber = attemptedRevisionNumber;
     this.latestRevisionNumber = latestRevisionNumber;
+  }
+}
+
+export class TicketStateConflictError extends Error {
+  readonly code = 'TICKET_STATE_CONFLICT';
+  readonly currentStatus: TicketStatus;
+  readonly expectedStatus: TicketStatus | TicketStatus[];
+
+  constructor(
+    message: string,
+    currentStatus: TicketStatus,
+    expectedStatus: TicketStatus | TicketStatus[]
+  ) {
+    super(message);
+    this.name = 'TicketStateConflictError';
+    this.currentStatus = currentStatus;
+    this.expectedStatus = expectedStatus;
   }
 }
 
@@ -312,16 +342,376 @@ export function computeFieldChanges(
   return changes.slice(0, 16);
 }
 
+export function isCancellableTicketStatus(status: TicketStatus): status is CancellableTicketStatus {
+  return (
+    status === 'Draft' ||
+    status === 'Awaiting confirmation' ||
+    status === 'Ready for work'
+  );
+}
+
+export function validateAddRevisionAttempt(
+  ticket: Pick<TicketRecord, 'status'>
+): void {
+  if (ticket.status === 'Completed') {
+    throw new TicketStateConflictError(
+      'Completed tickets are locked. Reopen this ticket before recording a correction.',
+      ticket.status,
+      ['Draft', 'Awaiting confirmation', 'Ready for work']
+    );
+  }
+  if (ticket.status === 'Cancelled') {
+    throw new TicketStateConflictError(
+      'Cancelled tickets cannot be edited. Restore this ticket before recording a correction.',
+      ticket.status,
+      ['Draft', 'Awaiting confirmation', 'Ready for work']
+    );
+  }
+}
+
 export function validateConfirmationAttempt(
   ticket: Pick<TicketRecord, 'status' | 'latestRevisionNumber'>,
   expectedRevisionNumber: number
 ): void {
   if (ticket.status === 'Completed') {
-    throw new Error('Completed tickets are locked and cannot be re-confirmed.');
+    throw new TicketStateConflictError(
+      'Completed tickets are locked and cannot be re-confirmed.',
+      ticket.status,
+      ['Draft', 'Awaiting confirmation']
+    );
+  }
+  if (ticket.status === 'Cancelled') {
+    throw new TicketStateConflictError(
+      'Cancelled tickets cannot be confirmed. Restore this ticket first.',
+      ticket.status,
+      ['Draft', 'Awaiting confirmation']
+    );
+  }
+  if (ticket.status === 'Ready for work') {
+    throw new TicketStateConflictError(
+      'This revision is already confirmed and ready for work.',
+      ticket.status,
+      ['Draft', 'Awaiting confirmation']
+    );
   }
   if (expectedRevisionNumber !== ticket.latestRevisionNumber) {
     throw new StaleRevisionError(expectedRevisionNumber, ticket.latestRevisionNumber);
   }
+}
+
+export function validateMarkCompletedAttempt(
+  ticket: Pick<TicketRecord, 'status' | 'latestRevisionNumber' | 'confirmedRevisionNumber'>,
+  expectedRevisionNumber?: number
+): void {
+  if (ticket.status === 'Completed') {
+    throw new TicketStateConflictError(
+      'This ticket is already marked completed.',
+      ticket.status,
+      'Ready for work'
+    );
+  }
+  if (ticket.status === 'Cancelled') {
+    throw new TicketStateConflictError(
+      'Cancelled tickets cannot be marked completed. Restore this ticket first.',
+      ticket.status,
+      'Ready for work'
+    );
+  }
+  if (ticket.status !== 'Ready for work') {
+    throw new TicketStateConflictError(
+      'Confirm the latest instruction before marking this ticket completed.',
+      ticket.status,
+      'Ready for work'
+    );
+  }
+  if (
+    expectedRevisionNumber !== undefined &&
+    expectedRevisionNumber !== ticket.latestRevisionNumber
+  ) {
+    throw new StaleRevisionError(expectedRevisionNumber, ticket.latestRevisionNumber);
+  }
+  if (ticket.confirmedRevisionNumber !== ticket.latestRevisionNumber) {
+    throw new TicketStateConflictError(
+      'Confirm the latest instruction before marking this ticket completed.',
+      ticket.status,
+      'Ready for work'
+    );
+  }
+}
+
+export function validateReopenAttempt(
+  ticket: Pick<TicketRecord, 'status' | 'latestRevisionNumber' | 'confirmedRevisionNumber'>,
+  expectedRevisionNumber?: number,
+  latestRevision?: Pick<TicketRevisionRecord, 'revisionNumber' | 'status'> | null
+): void {
+  if (ticket.status !== 'Completed') {
+    throw new TicketStateConflictError(
+      ticket.status === 'Ready for work'
+        ? 'This ticket is already open and ready for work.'
+        : `Only completed tickets can be reopened (current status: ${ticket.status}).`,
+      ticket.status,
+      'Completed'
+    );
+  }
+  if (
+    expectedRevisionNumber !== undefined &&
+    expectedRevisionNumber !== ticket.latestRevisionNumber
+  ) {
+    throw new StaleRevisionError(expectedRevisionNumber, ticket.latestRevisionNumber);
+  }
+  if (
+    ticket.confirmedRevisionNumber <= 0 ||
+    ticket.confirmedRevisionNumber !== ticket.latestRevisionNumber
+  ) {
+    throw new TicketStateConflictError(
+      'This completed ticket cannot be reopened to Ready for work because its latest revision is not confirmed.',
+      ticket.status,
+      'Completed'
+    );
+  }
+  if (
+    latestRevision &&
+    (latestRevision.revisionNumber !== ticket.latestRevisionNumber ||
+      latestRevision.status !== 'Confirmed')
+  ) {
+    throw new TicketStateConflictError(
+      'The latest revision is no longer confirmed, so this ticket cannot be reopened to Ready for work.',
+      ticket.status,
+      'Completed'
+    );
+  }
+}
+
+export function validateCancelAttempt(
+  ticket: Pick<TicketRecord, 'status' | 'latestRevisionNumber'>,
+  expectedStatus?: CancellableTicketStatus,
+  expectedRevisionNumber?: number
+): CancellableTicketStatus {
+  if (ticket.status === 'Cancelled') {
+    throw new TicketStateConflictError(
+      'This ticket is already cancelled.',
+      ticket.status,
+      ['Draft', 'Awaiting confirmation', 'Ready for work']
+    );
+  }
+  if (ticket.status === 'Completed') {
+    throw new TicketStateConflictError(
+      'Completed tickets must be reopened before they can be cancelled.',
+      ticket.status,
+      ['Draft', 'Awaiting confirmation', 'Ready for work']
+    );
+  }
+  if (!isCancellableTicketStatus(ticket.status)) {
+    throw new TicketStateConflictError(
+      `Ticket cannot be cancelled from status ${ticket.status}.`,
+      ticket.status,
+      ['Draft', 'Awaiting confirmation', 'Ready for work']
+    );
+  }
+  if (expectedStatus && ticket.status !== expectedStatus) {
+    throw new TicketStateConflictError(
+      `This ticket changed to ${ticket.status}. Refresh and review before cancelling.`,
+      ticket.status,
+      expectedStatus
+    );
+  }
+  if (
+    expectedRevisionNumber !== undefined &&
+    expectedRevisionNumber !== ticket.latestRevisionNumber
+  ) {
+    throw new StaleRevisionError(expectedRevisionNumber, ticket.latestRevisionNumber);
+  }
+  return ticket.status;
+}
+
+export function resolveRestoreTargetStatus(
+  ticket: Pick<TicketRecord, 'cancelledFromStatus' | 'confirmedRevisionNumber' | 'latestRevisionNumber'>
+): CancellableTicketStatus | null {
+  if (!ticket.cancelledFromStatus || !isCancellableTicketStatus(ticket.cancelledFromStatus)) {
+    return null;
+  }
+  if (
+    ticket.cancelledFromStatus === 'Ready for work' &&
+    ticket.confirmedRevisionNumber !== ticket.latestRevisionNumber
+  ) {
+    return null;
+  }
+  return ticket.cancelledFromStatus;
+}
+
+export function validateRestoreAttempt(
+  ticket: Pick<
+    TicketRecord,
+    'status' | 'cancelledFromStatus' | 'latestRevisionNumber' | 'confirmedRevisionNumber'
+  >,
+  expectedRevisionNumber?: number
+): CancellableTicketStatus {
+  if (ticket.status !== 'Cancelled') {
+    throw new TicketStateConflictError(
+      `Only cancelled tickets can be restored (current status: ${ticket.status}).`,
+      ticket.status,
+      'Cancelled'
+    );
+  }
+  if (
+    expectedRevisionNumber !== undefined &&
+    expectedRevisionNumber !== ticket.latestRevisionNumber
+  ) {
+    throw new StaleRevisionError(expectedRevisionNumber, ticket.latestRevisionNumber);
+  }
+  const targetStatus = resolveRestoreTargetStatus(ticket);
+  if (!targetStatus) {
+    throw new TicketStateConflictError(
+      'Cannot restore this ticket because its prior valid workflow status is missing or inconsistent.',
+      ticket.status,
+      'Cancelled'
+    );
+  }
+  return targetStatus;
+}
+
+export const MAX_IMPORT_TRANSACTION_WRITES = 450;
+
+const SAFE_FIRESTORE_ID_PATTERN = /^[a-zA-Z0-9_-]{1,128}$/;
+
+function fnv1a32Hex(input: string, seed: number): string {
+  let hash = seed >>> 0;
+  for (let i = 0; i < input.length; i += 1) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash.toString(16).padStart(8, '0');
+}
+
+/**
+ * Deterministic cloud document ID bound to destinationUid + local guest ticketId.
+ * Safe across retries, restarts, and multiple browser tabs without overwriting unrelated tickets.
+ */
+export function buildImportedCloudTicketId(
+  destinationUid: string,
+  sourceGuestTicketId: string
+): string {
+  const key = `${destinationUid.trim()}::${sourceGuestTicketId.trim()}`;
+  const partA = fnv1a32Hex(key, 0x811c9dc5);
+  const partB = fnv1a32Hex(`btc-import::${key}`, 0x9e3779b1);
+  return `imp-${partA}${partB}`;
+}
+
+export function validateTicketBundleForCloudImport(
+  detail: TicketDetail
+): { ok: true } | { ok: false; reason: string } {
+  if (!detail || !detail.ticket) {
+    return { ok: false, reason: 'Ticket record is missing.' };
+  }
+  const { ticket, revisions, turns } = detail;
+
+  if (!SAFE_FIRESTORE_ID_PATTERN.test(ticket.ticketId || '')) {
+    return { ok: false, reason: 'Local ticket identifier is invalid.' };
+  }
+  if (!ticket.createdAt || !ticket.updatedAt || !ticket.instructionAt) {
+    return { ok: false, reason: 'Ticket timestamps are incomplete.' };
+  }
+  if (ticket.ownerLanguage !== 'en' && ticket.ownerLanguage !== 'ta') {
+    return { ok: false, reason: 'Ticket owner language is invalid.' };
+  }
+  if (ticket.customerLanguage !== 'en' && ticket.customerLanguage !== 'ta') {
+    return { ok: false, reason: 'Ticket customer language is invalid.' };
+  }
+  const validStatuses: TicketStatus[] = [
+    'Draft',
+    'Awaiting confirmation',
+    'Ready for work',
+    'Completed',
+    'Cancelled',
+  ];
+  if (!validStatuses.includes(ticket.status)) {
+    return { ok: false, reason: `Unsupported ticket status: ${String(ticket.status)}.` };
+  }
+  if (
+    !Number.isInteger(ticket.latestRevisionNumber) ||
+    ticket.latestRevisionNumber < 1 ||
+    ticket.latestRevisionNumber > 1000
+  ) {
+    return { ok: false, reason: 'Ticket revision count is out of valid range.' };
+  }
+  if (
+    !Number.isInteger(ticket.confirmedRevisionNumber) ||
+    ticket.confirmedRevisionNumber < 0 ||
+    ticket.confirmedRevisionNumber > ticket.latestRevisionNumber
+  ) {
+    return { ok: false, reason: 'Confirmed revision number is inconsistent.' };
+  }
+  if (
+    (ticket.status === 'Ready for work' || ticket.status === 'Completed') &&
+    ticket.confirmedRevisionNumber !== ticket.latestRevisionNumber
+  ) {
+    return {
+      ok: false,
+      reason: 'Confirmed ticket status does not match its latest revision number.',
+    };
+  }
+  if (ticket.status === 'Cancelled') {
+    if (!ticket.cancelledAt || !ticket.cancelledFromStatus) {
+      return { ok: false, reason: 'Cancelled ticket is missing cancellation metadata.' };
+    }
+    if (!resolveRestoreTargetStatus(ticket)) {
+      return { ok: false, reason: 'Cancelled ticket has an invalid prior status.' };
+    }
+  }
+  if (!Array.isArray(revisions) || revisions.length === 0) {
+    return { ok: false, reason: 'Ticket has no saved revisions to import.' };
+  }
+  const seenRevNumbers = new Set<number>();
+  let maxRev = 0;
+  for (const rev of revisions) {
+    if (
+      !Number.isInteger(rev.revisionNumber) ||
+      rev.revisionNumber < 1 ||
+      rev.revisionNumber > 1000 ||
+      seenRevNumbers.has(rev.revisionNumber)
+    ) {
+      return { ok: false, reason: 'Ticket revision history contains invalid or duplicate numbers.' };
+    }
+    seenRevNumbers.add(rev.revisionNumber);
+    if (rev.revisionNumber > maxRev) maxRev = rev.revisionNumber;
+    if (rev.spokenLanguage !== 'en' && rev.spokenLanguage !== 'ta') {
+      return { ok: false, reason: `Revision #${rev.revisionNumber} has an invalid language.` };
+    }
+    if (rev.translatedLanguage !== 'en' && rev.translatedLanguage !== 'ta') {
+      return { ok: false, reason: `Revision #${rev.revisionNumber} has an invalid language.` };
+    }
+  }
+  if (maxRev !== ticket.latestRevisionNumber) {
+    return {
+      ok: false,
+      reason: 'Ticket revision history does not match its latest revision number.',
+    };
+  }
+  if (!Array.isArray(turns)) {
+    return { ok: false, reason: 'Ticket transcript history is malformed.' };
+  }
+  for (const turn of turns) {
+    if (turn.speaker !== 'owner' && turn.speaker !== 'customer') {
+      return { ok: false, reason: 'A saved transcript turn has an invalid speaker.' };
+    }
+    if (
+      (turn.sourceLanguage !== 'en' && turn.sourceLanguage !== 'ta') ||
+      (turn.targetLanguage !== 'en' && turn.targetLanguage !== 'ta')
+    ) {
+      return { ok: false, reason: 'A saved transcript turn has an invalid language.' };
+    }
+  }
+
+  // Firestore single-transaction limit is 500 writes (shop update + ticket + revisions + turns)
+  const totalWrites = 2 + revisions.length + turns.length;
+  if (totalWrites > MAX_IMPORT_TRANSACTION_WRITES) {
+    return {
+      ok: false,
+      reason: `Ticket has too many revisions and transcript entries (${totalWrites} records) for a single atomic import.`,
+    };
+  }
+
+  return { ok: true };
 }
 
 export function getShopTimezone(): string {

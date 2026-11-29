@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { registerHooks } from 'node:module';
+import * as nodeModule from 'node:module';
 import path from 'node:path';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
@@ -13,6 +13,35 @@ import {
   setGuestSessionFlag,
 } from './lib/guest-session.ts';
 import type { TicketRecord } from './lib/types.ts';
+
+interface ResolveHookContext {
+  parentURL?: string;
+}
+interface ResolveHookOutput {
+  url: string;
+  shortCircuit?: boolean;
+}
+interface LoadHookOutput {
+  format?: string;
+  source?: string | ArrayBuffer | Uint8Array;
+  shortCircuit?: boolean;
+}
+interface ModuleHooks {
+  resolve?: (
+    specifier: string,
+    context: ResolveHookContext,
+    nextResolve: (specifier: string, context?: ResolveHookContext) => ResolveHookOutput
+  ) => ResolveHookOutput;
+  load?: (
+    url: string,
+    context: Record<string, unknown>,
+    nextLoad: (url: string, context?: Record<string, unknown>) => LoadHookOutput
+  ) => LoadHookOutput;
+}
+
+const registerHooks = (
+  nodeModule as typeof nodeModule & { registerHooks: (hooks: ModuleHooks) => void }
+).registerHooks;
 
 const ROOT = process.cwd();
 
@@ -316,3 +345,145 @@ test('security and isolation invariants: guest CTA placement, zero hardcoded fir
   assert.match(headerSrc, /Exit guest mode/);
   assert.match(headerSrc, /exitGuestMode\(\)/);
 });
+
+test('buildRemappedCloudBundle strips extra fields and emits strictly firestore.rules-compliant documents', () => {
+  const dirtyDetail = {
+    ticket: {
+      ticketId: 'btc-0018',
+      shopId: 'preview-shop-owner',
+      ticketNumber: 'BTC-0018',
+      customerName: 'Asha',
+      customerReference: 'Walk-in #8',
+      garment: 'Silk blouse',
+      status: 'Completed' as const,
+      ownerLanguage: 'en' as const,
+      customerLanguage: 'ta' as const,
+      latestInstructionSummary: 'Silk blouse · Shorten sleeves · 1/2 inch · Hand hem',
+      latestConfirmedInstruction: 'Silk blouse · Shorten sleeves · 1/2 inch · Hand hem',
+      latestFields: {
+        garment: 'Silk blouse',
+        alteration: 'Shorten sleeves',
+        measurement: '1/2',
+        unit: 'inch',
+        method: 'Hand hem',
+        pickupDeadline: '',
+        preservedPhrases: ['half an inch'],
+        notes: '',
+      },
+      latestRevisionNumber: 2,
+      confirmedRevisionNumber: 2,
+      instructionAt: '',
+      pickupDeadline: '',
+      createdAt: '2026-11-28T09:00:00.000Z',
+      updatedAt: '2026-11-28T09:15:00.000Z',
+      completedAt: '2026-11-28T09:15:00.000Z',
+      reopenedAt: '2026-11-28T09:10:00.000Z',
+      importedFromGuestId: 'legacy-key',
+    },
+    revisions: [
+      {
+        revisionId: 'bad id with spaces',
+        revisionNumber: 2,
+        ticketId: 'btc-0018',
+        shopId: 'preview-shop-owner',
+        spokenLanguage: 'ta' as const,
+        translatedLanguage: 'en' as const,
+        originalTranscript: 'அரை இன்ச் குறைக்கவும்',
+        translatedText: 'Shorten by half an inch',
+        instructionSummary: 'Silk blouse · Shorten sleeves · 1/2 inch · Hand hem',
+        fields: {
+          garment: 'Silk blouse',
+          alteration: 'Shorten sleeves',
+          measurement: '1/2',
+          unit: 'inch',
+          method: 'Hand hem',
+          pickupDeadline: '',
+          preservedPhrases: [],
+          notes: '',
+        },
+        changes: [],
+        missingFields: [],
+        instructionAt: '',
+        status: 'Confirmed' as const,
+        confirmedAt: '',
+        createdAt: '2026-11-28T09:10:00.000Z',
+      },
+    ],
+    turns: [
+      {
+        turnId: 'dup-turn',
+        ticketId: 'btc-0018',
+        shopId: 'preview-shop-owner',
+        speaker: 'customer' as const,
+        sourceLanguage: 'ta' as const,
+        targetLanguage: 'en' as const,
+        originalText: 'அரை இன்ச் குறைக்கவும்',
+        translatedText: 'Shorten by half an inch',
+        revisionNumber: 0,
+        createdAt: '',
+      },
+      {
+        turnId: 'dup-turn',
+        ticketId: 'btc-0018',
+        shopId: 'preview-shop-owner',
+        speaker: 'owner' as const,
+        sourceLanguage: 'en' as const,
+        targetLanguage: 'ta' as const,
+        originalText: 'Okay',
+        translatedText: 'சரி',
+        revisionNumber: 2,
+        createdAt: '2026-11-28T09:11:00.000Z',
+      },
+    ],
+  };
+
+  const bundle = ticketStore.buildRemappedCloudBundle(
+    dirtyDetail,
+    'OwnerUid12345',
+    'imp-1234567890abcdef',
+    'BTC-0003'
+  );
+
+  // Strict allowed keys check matching firestore.rules isValidTicket
+  const allowedTicketKeys = new Set([
+    'ticketId',
+    'shopId',
+    'ticketNumber',
+    'customerName',
+    'customerReference',
+    'garment',
+    'status',
+    'ownerLanguage',
+    'customerLanguage',
+    'latestInstructionSummary',
+    'latestConfirmedInstruction',
+    'latestFields',
+    'latestRevisionNumber',
+    'confirmedRevisionNumber',
+    'instructionAt',
+    'pickupDeadline',
+    'createdAt',
+    'updatedAt',
+  ]);
+  for (const key of Object.keys(bundle.ticket)) {
+    assert.equal(allowedTicketKeys.has(key), true, `Unexpected ticket key: ${key}`);
+  }
+  assert.equal(bundle.ticket.ticketId, 'imp-1234567890abcdef');
+  assert.equal(bundle.ticket.ticketNumber, 'BTC-0003');
+  assert.equal(bundle.ticket.shopId, 'OwnerUid12345');
+  assert.equal(bundle.ticket.status, 'Completed');
+  assert.equal(bundle.ticket.latestRevisionNumber, 2);
+  assert.equal(bundle.ticket.confirmedRevisionNumber, 2);
+  assert.equal(bundle.ticket.instructionAt.length >= 1 && bundle.ticket.instructionAt.length <= 64, true);
+
+  // Revision ID normalized & empty confirmedAt omitted
+  assert.equal(bundle.revisions[0]?.revisionId, 'rev-0002');
+  assert.equal('confirmedAt' in (bundle.revisions[0] ?? {}), false);
+  assert.equal((bundle.revisions[0]?.instructionAt.length ?? 0) >= 1, true);
+
+  // Turn IDs deduplicated & revisionNumber >= 1
+  assert.notEqual(bundle.turns[0]?.turnId, bundle.turns[1]?.turnId);
+  assert.equal(bundle.turns[0]?.revisionNumber, 1);
+  assert.equal(bundle.turns[1]?.revisionNumber, 2);
+});
+

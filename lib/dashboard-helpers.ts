@@ -9,6 +9,7 @@ export interface DashboardSummaryCounts {
   readyForWork: number;
   draft: number;
   completed: number;
+  cancelled: number;
 }
 
 export interface TicketDeadlineMeta {
@@ -89,7 +90,7 @@ export function getTicketDeadlineMeta(
   now: Date = new Date()
 ): TicketDeadlineMeta {
   const hasPickup = Boolean(ticket.pickupDeadline && ticket.pickupDeadline.trim());
-  if (!hasPickup || ticket.status === 'Completed') {
+  if (!hasPickup || ticket.status === 'Completed' || ticket.status === 'Cancelled') {
     return {
       hasPickup,
       isDueToday: false,
@@ -112,13 +113,22 @@ export function computeDashboardSummary(
   timezone?: string,
   now: Date = new Date()
 ): DashboardSummaryCounts {
+  let total = 0;
   let needsReview = 0;
   let dueToday = 0;
   let readyForWork = 0;
   let draft = 0;
   let completed = 0;
+  let cancelled = 0;
 
   for (const ticket of tickets) {
+    if (ticket.status === 'Cancelled') {
+      cancelled += 1;
+      continue;
+    }
+
+    total += 1;
+
     if (ticket.status === 'Awaiting confirmation') {
       needsReview += 1;
     } else if (ticket.status === 'Ready for work') {
@@ -135,12 +145,13 @@ export function computeDashboardSummary(
   }
 
   return {
-    total: tickets.length,
+    total,
     needsReview,
     dueToday,
     readyForWork,
     draft,
     completed,
+    cancelled,
   };
 }
 
@@ -154,11 +165,19 @@ export function filterDashboardTickets(
   const q = searchQuery.trim().toLowerCase();
 
   return tickets.filter((ticket) => {
-    if (queueFilter === 'Due today') {
-      if (ticket.status === 'Completed' || !isPickupDueToday(ticket.pickupDeadline, timezone, now)) {
+    if (queueFilter === 'All') {
+      if (ticket.status === 'Cancelled') {
         return false;
       }
-    } else if (queueFilter !== 'All' && ticket.status !== queueFilter) {
+    } else if (queueFilter === 'Due today') {
+      if (
+        ticket.status === 'Completed' ||
+        ticket.status === 'Cancelled' ||
+        !isPickupDueToday(ticket.pickupDeadline, timezone, now)
+      ) {
+        return false;
+      }
+    } else if (ticket.status !== queueFilter) {
       return false;
     }
 
@@ -181,6 +200,15 @@ export function getTicketActionMeta(
   const href = `/tickets/${ticket.ticketId}`;
   const rev = ticket.latestRevisionNumber || 1;
   const isChangedAwaitingReview = ticket.status === 'Awaiting confirmation' && rev > 1;
+
+  if (ticket.status === 'Cancelled') {
+    return {
+      label: 'Open ticket',
+      isChangedAwaitingReview: false,
+      revisionLabel: `Cancelled · Rev ${rev}`,
+      href,
+    };
+  }
 
   if (isChangedAwaitingReview) {
     return {

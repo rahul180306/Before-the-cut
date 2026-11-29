@@ -91,7 +91,7 @@ export async function POST(req: Request) {
   } catch (err) {
     if (err instanceof ServerAuthError) {
       return NextResponse.json(
-        { error: err.message },
+        { error: err.message, code: 'AUTH_REQUIRED' },
         { status: err.status, headers: NO_STORE_HEADERS }
       );
     }
@@ -103,12 +103,15 @@ export async function POST(req: Request) {
     }
     if (err instanceof SarvamUpstreamError || err instanceof TranscriptionUpstreamError) {
       return NextResponse.json(
-        { error: err.message },
+        { error: err.message, code: err.code },
         { status: err.status, headers: NO_STORE_HEADERS }
       );
     }
     return NextResponse.json(
-      { error: 'Voice transcription failed unexpectedly. You can still type or paste below.' },
+      {
+        error: 'Voice transcription failed unexpectedly. You can still type or paste below.',
+        code: 'TRANSCRIPTION_UPSTREAM_ERROR',
+      },
       { status: 500, headers: NO_STORE_HEADERS }
     );
   }

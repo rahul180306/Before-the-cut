@@ -1,7 +1,7 @@
 {
   "name": "FlowerX",
   "description": "FlowerX — A voice-first web experience for India. Speak in your own words, check what the AI understood, and correct any detail before you confirm.",
-  "requestFramePermissions": [],
+  "requestFramePermissions": ["microphone"],
   "majorCapabilities": [
     "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
   ]

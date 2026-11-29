@@ -4,7 +4,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { MotionConfig } from 'motion/react';
-import { ArrowLeft, Keyboard, Mic } from 'lucide-react';
+import { ArrowLeft, Keyboard, Mic, RotateCcw } from 'lucide-react';
 import { useAuth } from './AuthProvider';
 import { ProtectedWorkspaceShell } from './ProtectedWorkspaceShell';
 import {
@@ -21,20 +21,27 @@ import {
   sanitizeAlterationFields,
 } from '@/lib/types';
 import {
+  applyTargetedAnswerToDraft,
   applyUnitToDraft,
   buildCombinedTurnsTranscript,
   buildTurnsForPersistence,
+  classifyMicrophoneError,
+  classifyVoiceApiError,
+  createBlankDraftState,
   createTurnSnapshotFromDraft,
+  deriveNextIntakeQuestion,
   detectCriticalConflicts,
   fileExtensionForAudioMime,
   isExtractedVoiceDraft,
   isValidSttLanguageCode,
   mapBcp47ToFirestoreLanguage,
   MAX_RECORDING_SECONDS,
+  normalizePreservedPhraseKey,
   PREFERRED_RECORDER_MIME_TYPES,
   recalculateDraftFromExtraction,
   validateAudioUpload,
   validateTranscriptInput,
+  type ClassifiedVoiceApiError,
   type CriticalConflict,
   type CriticalConflictOption,
   type DraftConversationTurn,
@@ -42,8 +49,12 @@ import {
   type ExtractedVoiceDraft,
   type FieldConflict,
   type FormDraftState,
+  type IntakeFollowUpQuestion,
+  type IntakeQuestionTarget,
   type MergeFieldKey,
+  type MicIssueState,
   type SarvamSttLanguageCode,
+  type VoiceApiErrorKind,
 } from '@/lib/voice-intake';
 
 type WorkspaceView = 'voice' | 'manual' | 'review';
@@ -78,42 +89,39 @@ function pickSupportedRecorderMime(): string | null {
   return null;
 }
 
-function mapMediaErrorMessage(err: unknown): { message: string; unavailable: boolean } {
-  const name = err instanceof Error ? err.name : '';
-  if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
-    return {
-      unavailable: true,
-      message:
-        'Microphone access was blocked in this browser. Allow microphone permission in site settings, or use Type instead or Paste / dictate right away.',
-    };
+class VoiceRequestError extends Error {
+  readonly classified: ClassifiedVoiceApiError;
+
+  constructor(classified: ClassifiedVoiceApiError) {
+    super(classified.message);
+    this.name = 'VoiceRequestError';
+    this.classified = classified;
   }
-  if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
-    return {
-      unavailable: true,
-      message:
-        'No microphone was detected on this device. You can switch to Type instead or paste/dictate wording.',
-    };
+}
+
+function isRunningInEmbeddedFrame(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.self !== window.top;
+  } catch {
+    return true;
   }
-  if (name === 'NotReadableError' || name === 'TrackStartError') {
-    return {
-      unavailable: true,
-      message:
-        'Your microphone is currently in use by another app. Close the other app and try again, or use Type instead.',
-    };
-  }
-  return {
-    unavailable: true,
-    message:
-      'In-browser voice recording is unavailable in this browser context. You can use Type instead or paste/dictate wording.',
-  };
+}
+
+function mapMediaErrorState(err: unknown): MicIssueState {
+  const isEmbeddedFrame = isRunningInEmbeddedFrame();
+  const isSecureContext =
+    typeof window !== 'undefined' ? window.isSecureContext !== false : true;
+  return classifyMicrophoneError(err, { isEmbeddedFrame, isSecureContext });
 }
 
 function NewTicketInner() {
   const { shop, firebaseUser, storageMode, isGuest } = useAuth();
   const router = useRouter();
 
-  // Stable idempotency key for this ticket workspace instance
+  // Stable idempotency key + monotonic session guard so stale requests never cross drafts
   const clientTicketIdRef = useRef<string>(createIdempotentTicketId());
+  const draftSessionIdRef = useRef<number>(1);
   const submittingLockRef = useRef<boolean>(false);
   const mountedRef = useRef<boolean>(true);
 
@@ -121,6 +129,7 @@ function NewTicketInner() {
   const [view, setView] = useState<WorkspaceView>('voice');
   const [previousCaptureView, setPreviousCaptureView] = useState<'voice' | 'manual'>('voice');
   const [pendingSwitch, setPendingSwitch] = useState<PendingRecordingSwitch>(null);
+  const [pendingDiscard, setPendingDiscard] = useState(false);
 
   // Shared ticket draft fields
   const [capturedAt, setCapturedAt] = useState<string>(() => new Date().toISOString());
@@ -137,6 +146,9 @@ function NewTicketInner() {
 
   // Track manual edits & phrase removals separately from AI recalculation
   const dirtyFieldsRef = useRef<Set<MergeFieldKey>>(new Set());
+  const [dirtyFieldsState, setDirtyFieldsState] = useState<ReadonlySet<MergeFieldKey>>(
+    () => new Set()
+  );
   const manualPhrasesRef = useRef<Set<string>>(new Set());
   const removedPhrasesRef = useRef<Set<string>>(new Set());
 
@@ -206,9 +218,11 @@ function NewTicketInner() {
   const [recordingState, setRecordingState] = useState<VoiceRecordingState>('idle');
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [activeStream, setActiveStream] = useState<MediaStream | null>(null);
-  const [micUnavailableReason, setMicUnavailableReason] = useState<string | null>(null);
+  const [micIssue, setMicIssue] = useState<MicIssueState | null>(null);
   const [voiceError, setVoiceError] = useState<string | null>(null);
+  const [voiceErrorKind, setVoiceErrorKind] = useState<VoiceApiErrorKind | null>(null);
   const [voiceNotice, setVoiceNotice] = useState<string | null>(null);
+  const [loadedFromDemoSample, setLoadedFromDemoSample] = useState(false);
 
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
@@ -218,6 +232,8 @@ function NewTicketInner() {
   const recordedMimeRef = useRef<string>('audio/webm');
   const recordingSpeakerRef = useRef<DraftTurnSpeaker>('customer');
   const recordingLangRef = useRef<SarvamSttLanguageCode>('unknown');
+  const recordingTargetFieldRef = useRef<IntakeQuestionTarget | null>(null);
+  const activeQuestionRef = useRef<IntakeFollowUpQuestion | null>(null);
 
   // Save state
   const [submitting, setSubmitting] = useState<'awaiting' | 'confirm' | null>(null);
@@ -256,9 +272,13 @@ function NewTicketInner() {
       !pickSupportedRecorderMime();
     if (!unsupported) return;
     const id = window.setTimeout(() => {
-      setMicUnavailableReason(
-        'This browser does not support in-browser audio recording. Use Type instead or Paste / dictate below.'
-      );
+      setMicIssue({
+        kind: 'unsupported-browser',
+        title: 'In-browser recording is unavailable',
+        message:
+          'This browser does not support in-browser audio recording. Use Type instead or Paste / dictate below.',
+        canRetryMic: false,
+      });
     }, 0);
     return () => window.clearTimeout(id);
   }, []);
@@ -283,12 +303,20 @@ function NewTicketInner() {
 
   const getAuthToken = useCallback(async (): Promise<string> => {
     if (!firebaseUser) {
-      throw new Error('Your shop session is not active. Please sign in again.');
+      throw new VoiceRequestError(
+        classifyVoiceApiError({
+          status: 401,
+          code: 'AUTH_REQUIRED',
+          serverError: 'Your shop session is not active. Please sign in again.',
+          phase: 'extract',
+        })
+      );
     }
     return firebaseUser.getIdToken();
   }, [firebaseUser]);
 
   const applyDraftState = useCallback((nextDraft: FormDraftState) => {
+    setCustomerReference(nextDraft.customerReference);
     setGarment(nextDraft.garment);
     setAlteration(nextDraft.alteration);
     setAmount(nextDraft.amount);
@@ -300,6 +328,59 @@ function NewTicketInner() {
     setPreservedPhrases(nextDraft.preservedPhrases);
   }, []);
 
+  /**
+   * Cleanly isolates and resets the workspace to a blank ticket with a fresh clientTicketId
+   * and incremented draftSessionIdRef so no in-flight async request can cross drafts.
+   */
+  const resetToBlankDraft = useCallback(() => {
+    draftSessionIdRef.current += 1;
+    draftSyncRequestIdRef.current += 1;
+    draftSyncAbortRef.current?.abort();
+    draftSyncAbortRef.current = null;
+    turnRevisionMapRef.current.clear();
+
+    cancelledRef.current = true;
+    chunksRef.current = [];
+    const recorder = mediaRecorderRef.current;
+    if (recorder && recorder.state !== 'inactive') {
+      try {
+        recorder.stop();
+      } catch {
+        // Ignore stop failure
+      }
+    }
+    releaseMicrophone();
+    setRecordingState('idle');
+    setElapsedSeconds(0);
+
+    const blank = createBlankDraftState();
+    draftRef.current = blank;
+    applyDraftState(blank);
+    dirtyFieldsRef.current.clear();
+    setDirtyFieldsState(new Set());
+    manualPhrasesRef.current.clear();
+    removedPhrasesRef.current.clear();
+
+    turnsRef.current = [];
+    setTurns([]);
+    setExtracted(null);
+    setManualConflicts([]);
+    setResolvedConflictIds(new Set());
+    setDraftSyncStatus('idle');
+    setLoadedFromDemoSample(false);
+    setVoiceError(null);
+    setVoiceErrorKind(null);
+    setVoiceNotice(null);
+    setSaveError(null);
+    setPendingDiscard(false);
+    setPendingSwitch(null);
+
+    clientTicketIdRef.current = createIdempotentTicketId();
+    setCapturedAt(new Date().toISOString());
+    setPreviousCaptureView('voice');
+    setView('voice');
+  }, [applyDraftState, releaseMicrophone]);
+
   const callExtractEndpoint = useCallback(
     async (
       textToExtract: string,
@@ -308,30 +389,57 @@ function NewTicketInner() {
       signal?: AbortSignal
     ): Promise<ExtractedVoiceDraft> => {
       if (isGuest || storageMode === 'preview') {
-        throw new Error(
-          'Live AI extraction requires a signed-in shop account. Use Type instead in guest demo mode.'
+        throw new VoiceRequestError(
+          classifyVoiceApiError({
+            status: 401,
+            code: 'AUTH_REQUIRED',
+            serverError:
+              'Live AI extraction requires a signed-in shop account. Use Type instead in guest demo mode.',
+            phase: 'extract',
+          })
         );
       }
       const validated = validateTranscriptInput(textToExtract);
       if (!validated.ok) {
-        throw new Error(validated.error);
+        throw new VoiceRequestError(
+          classifyVoiceApiError({
+            status: 400,
+            code: 'INVALID_INPUT',
+            serverError: validated.error,
+            phase: 'extract',
+          })
+        );
       }
       const token = await getAuthToken();
-      const response = await fetch('/api/voice/extract', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({
-          transcript: validated.transcript,
-          spokenLanguageCode: langCode,
-          ownerLanguage,
-          timezone,
-          capturedAt: captureIso,
-        }),
-        signal: signal ?? null,
-      });
+      let response: Response;
+      try {
+        response = await fetch('/api/voice/extract', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            transcript: validated.transcript,
+            spokenLanguageCode: langCode,
+            ownerLanguage,
+            timezone,
+            capturedAt: captureIso,
+          }),
+          signal: signal ?? null,
+        });
+      } catch (err) {
+        if (err instanceof Error && err.name === 'AbortError') {
+          throw err;
+        }
+        throw new VoiceRequestError(
+          classifyVoiceApiError({
+            status: 0,
+            code: 'NETWORK_ERROR',
+            phase: 'extract',
+          })
+        );
+      }
 
       const rawPayload = (await response.json().catch(() => null)) as
         | Record<string, unknown>
@@ -340,18 +448,32 @@ function NewTicketInner() {
         rawPayload && typeof rawPayload['error'] === 'string' && rawPayload['error'].trim()
           ? rawPayload['error'].trim()
           : '';
+      const serverCode =
+        rawPayload && typeof rawPayload['code'] === 'string' && rawPayload['code'].trim()
+          ? rawPayload['code'].trim()
+          : '';
 
       if (!response.ok) {
-        throw new Error(
-          serverError ||
-            'Could not extract ticket details right now. Your transcript is preserved — you can review or edit manually.'
+        throw new VoiceRequestError(
+          classifyVoiceApiError({
+            status: response.status,
+            code: serverCode,
+            serverError,
+            phase: 'extract',
+          })
         );
       }
 
       if (!isExtractedVoiceDraft(rawPayload)) {
-        throw new Error(
-          serverError ||
-            'Extraction returned an unexpected response. Your transcript is preserved — you can edit the fields manually.'
+        throw new VoiceRequestError(
+          classifyVoiceApiError({
+            status: 502,
+            code: 'INVALID_DRAFT',
+            serverError:
+              serverError ||
+              'Extraction returned an unexpected response. Your transcript is preserved — you can edit the fields manually.',
+            phase: 'extract',
+          })
         );
       }
 
@@ -367,6 +489,7 @@ function NewTicketInner() {
    */
   const recalculateFromTurns = useCallback(
     async (targetTurns: DraftConversationTurn[]) => {
+      const sessionId = draftSessionIdRef.current;
       draftSyncRequestIdRef.current += 1;
       const requestId = draftSyncRequestIdRef.current;
 
@@ -432,7 +555,11 @@ function NewTicketInner() {
           controller.signal
         );
 
-        if (!mountedRef.current || requestId !== draftSyncRequestIdRef.current) {
+        if (
+          !mountedRef.current ||
+          sessionId !== draftSessionIdRef.current ||
+          requestId !== draftSyncRequestIdRef.current
+        ) {
           return;
         }
 
@@ -448,23 +575,36 @@ function NewTicketInner() {
             removedPreservedPhrases: removedPhrasesRef.current,
           }
         );
+        draftRef.current = recalculated.nextDraft;
         applyDraftState(recalculated.nextDraft);
         setManualConflicts(recalculated.manualConflicts);
         setDraftSyncStatus('synced');
+        setVoiceError(null);
+        setVoiceErrorKind(null);
         setVoiceNotice(null);
       } catch (err) {
         if (err instanceof Error && err.name === 'AbortError') {
           return;
         }
-        if (!mountedRef.current || requestId !== draftSyncRequestIdRef.current) {
+        if (
+          !mountedRef.current ||
+          sessionId !== draftSessionIdRef.current ||
+          requestId !== draftSyncRequestIdRef.current
+        ) {
           return;
         }
         setDraftSyncStatus('error');
-        setVoiceError(
-          err instanceof Error
-            ? err.message
-            : 'Could not update ticket details from the latest turns. You can retry or edit manually.'
-        );
+        if (err instanceof VoiceRequestError) {
+          setVoiceError(err.classified.message);
+          setVoiceErrorKind(err.classified.kind);
+        } else {
+          setVoiceError(
+            err instanceof Error
+              ? err.message
+              : 'Could not update ticket details from the latest turns. You can retry or edit manually.'
+          );
+          setVoiceErrorKind('temporary');
+        }
       }
     },
     [applyDraftState, callExtractEndpoint, isGuest, ownerLanguage, storageMode, timezone]
@@ -480,9 +620,27 @@ function NewTicketInner() {
       spokenLanguageCode: string;
       originalText: string;
       capturedAt: string;
+      answeredField?: IntakeQuestionTarget;
     }) => {
       const trimmed = params.originalText.trim();
       if (!trimmed) return;
+
+      const sessionId = draftSessionIdRef.current;
+
+      // Apply direct short answers to the targeted field immediately so visible editable fields
+      // update right away (including in Guest demo or if extraction temporarily fails).
+      // Targeted conversation replies are NOT manual form edits, so do not mark them dirty.
+      if (params.answeredField && params.answeredField !== 'conflict') {
+        const targeted = applyTargetedAnswerToDraft(
+          draftRef.current,
+          params.answeredField,
+          trimmed
+        );
+        if (targeted.updatedFields.length > 0) {
+          draftRef.current = targeted.nextDraft;
+          applyDraftState(targeted.nextDraft);
+        }
+      }
 
       const turnId = createTurnId();
       const nextRev = 1;
@@ -499,6 +657,7 @@ function NewTicketInner() {
         translationPending: true,
         translationError: null,
         extractedSnapshot: null,
+        ...(params.answeredField ? { answeredField: params.answeredField } : {}),
       };
 
       const nextTurns = [...turnsRef.current, newTurn];
@@ -535,7 +694,7 @@ function NewTicketInner() {
             controller.signal
           );
 
-          if (!mountedRef.current) return;
+          if (!mountedRef.current || sessionId !== draftSessionIdRef.current) return;
           const stillSameTurn =
             turnRevisionMapRef.current.get(turnId) === nextRev &&
             turnsRef.current.some((t) => t.id === turnId);
@@ -575,17 +734,22 @@ function NewTicketInner() {
               removedPreservedPhrases: removedPhrasesRef.current,
             }
           );
+          draftRef.current = recalculated.nextDraft;
           applyDraftState(recalculated.nextDraft);
           setManualConflicts(recalculated.manualConflicts);
           setDraftSyncStatus('synced');
+          setVoiceError(null);
+          setVoiceErrorKind(null);
           setVoiceNotice(null);
         } catch (err) {
           if (err instanceof Error && err.name === 'AbortError') return;
-          if (!mountedRef.current) return;
+          if (!mountedRef.current || sessionId !== draftSessionIdRef.current) return;
           const msg =
             err instanceof Error
               ? err.message
               : 'Could not translate or extract this clip. You can edit manually.';
+          const kind: VoiceApiErrorKind =
+            err instanceof VoiceRequestError ? err.classified.kind : 'temporary';
 
           if (turnRevisionMapRef.current.get(turnId) === nextRev) {
             const updated = turnsRef.current.map((t) =>
@@ -600,6 +764,7 @@ function NewTicketInner() {
           if (requestId === draftSyncRequestIdRef.current) {
             setDraftSyncStatus('error');
             setVoiceError(msg);
+            setVoiceErrorKind(kind);
           }
         }
         return;
@@ -612,13 +777,14 @@ function NewTicketInner() {
       draftSyncAbortRef.current?.abort();
       setDraftSyncStatus('checking');
 
+      let skipFullRecalcError: VoiceRequestError | null = null;
       try {
         const clipDraft = await callExtractEndpoint(
           trimmed,
           params.spokenLanguageCode || 'unknown',
           params.capturedAt
         );
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || sessionId !== draftSessionIdRef.current) return;
 
         const stillSameTurn =
           turnRevisionMapRef.current.get(turnId) === nextRev &&
@@ -642,8 +808,11 @@ function NewTicketInner() {
           turnsRef.current = updated;
           setTurns(updated);
         }
-      } catch {
-        if (!mountedRef.current) return;
+      } catch (err) {
+        if (!mountedRef.current || sessionId !== draftSessionIdRef.current) return;
+        if (err instanceof VoiceRequestError && !err.classified.retryable) {
+          skipFullRecalcError = err;
+        }
         if (turnRevisionMapRef.current.get(turnId) === nextRev) {
           const updated = turnsRef.current.map((t) =>
             t.id === turnId
@@ -659,7 +828,15 @@ function NewTicketInner() {
         }
       }
 
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || sessionId !== draftSessionIdRef.current) return;
+      if (skipFullRecalcError) {
+        if (pendingTurnBatchId === draftSyncRequestIdRef.current) {
+          setDraftSyncStatus('error');
+          setVoiceError(skipFullRecalcError.classified.message);
+          setVoiceErrorKind(skipFullRecalcError.classified.kind);
+        }
+        return;
+      }
       // Only trigger full recalculation if no newer turn mutation superseded this turn addition
       if (pendingTurnBatchId === draftSyncRequestIdRef.current) {
         void recalculateFromTurns(turnsRef.current);
@@ -675,6 +852,7 @@ function NewTicketInner() {
       const existing = turnsRef.current.find((t) => t.id === turnId);
       if (!existing) return;
 
+      const sessionId = draftSessionIdRef.current;
       const nextRev = (turnRevisionMapRef.current.get(turnId) ?? 0) + 1;
       turnRevisionMapRef.current.set(turnId, nextRev);
 
@@ -707,16 +885,105 @@ function NewTicketInner() {
       draftSyncRequestIdRef.current += 1;
       const editBatchId = draftSyncRequestIdRef.current;
       draftSyncAbortRef.current?.abort();
+      const controller = new AbortController();
+      draftSyncAbortRef.current = controller;
       setDraftSyncStatus('checking');
       setVoiceError(null);
+      setVoiceErrorKind(null);
 
+      // Single-turn edit fast path: one /api/voice/extract call updates both turn & draft without duplicate requests
+      if (updatedTurns.length === 1) {
+        try {
+          const clipDraft = await callExtractEndpoint(
+            trimmed,
+            existing.spokenLanguageCode || 'unknown',
+            existing.capturedAt,
+            controller.signal
+          );
+          if (!mountedRef.current || sessionId !== draftSessionIdRef.current) return;
+          if (
+            turnRevisionMapRef.current.get(turnId) === nextRev &&
+            turnsRef.current.some((t) => t.id === turnId)
+          ) {
+            const snapshot = createTurnSnapshotFromDraft(clipDraft);
+            const refreshed = turnsRef.current.map((t) =>
+              t.id === turnId
+                ? {
+                    ...t,
+                    spokenLanguageCode: clipDraft.spokenLanguageCode || t.spokenLanguageCode,
+                    translatedText: clipDraft.translatedText || t.originalText,
+                    wasTranslated: clipDraft.wasTranslated,
+                    translationPending: false,
+                    translationError: null,
+                    extractedSnapshot: snapshot,
+                  }
+                : t
+            );
+            turnsRef.current = refreshed;
+            setTurns(refreshed);
+          }
+
+          if (editBatchId !== draftSyncRequestIdRef.current) {
+            return;
+          }
+
+          setExtracted(clipDraft);
+          const recalculated = recalculateDraftFromExtraction(
+            draftRef.current,
+            dirtyFieldsRef.current,
+            clipDraft,
+            {
+              timezone,
+              turns: turnsRef.current,
+              manualPreservedPhrases: manualPhrasesRef.current,
+              removedPreservedPhrases: removedPhrasesRef.current,
+            }
+          );
+          draftRef.current = recalculated.nextDraft;
+          applyDraftState(recalculated.nextDraft);
+          setManualConflicts(recalculated.manualConflicts);
+          setDraftSyncStatus('synced');
+          setVoiceError(null);
+          setVoiceErrorKind(null);
+        } catch (err) {
+          if (err instanceof Error && err.name === 'AbortError') return;
+          if (!mountedRef.current || sessionId !== draftSessionIdRef.current) return;
+          if (turnRevisionMapRef.current.get(turnId) === nextRev) {
+            const refreshed = turnsRef.current.map((t) =>
+              t.id === turnId
+                ? { ...t, translationPending: false, translationError: null }
+                : t
+            );
+            turnsRef.current = refreshed;
+            setTurns(refreshed);
+          }
+          if (editBatchId === draftSyncRequestIdRef.current) {
+            setDraftSyncStatus('error');
+            if (err instanceof VoiceRequestError) {
+              setVoiceError(err.classified.message);
+              setVoiceErrorKind(err.classified.kind);
+            } else {
+              setVoiceError(
+                err instanceof Error
+                  ? err.message
+                  : 'Could not update ticket details from your edit. Your wording is preserved.'
+              );
+              setVoiceErrorKind('temporary');
+            }
+          }
+        }
+        return;
+      }
+
+      let nonRetryableEditError: VoiceRequestError | null = null;
       try {
         const clipDraft = await callExtractEndpoint(
           trimmed,
           existing.spokenLanguageCode || 'unknown',
-          existing.capturedAt
+          existing.capturedAt,
+          controller.signal
         );
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || sessionId !== draftSessionIdRef.current) return;
         if (
           turnRevisionMapRef.current.get(turnId) === nextRev &&
           turnsRef.current.some((t) => t.id === turnId)
@@ -738,8 +1005,12 @@ function NewTicketInner() {
           turnsRef.current = refreshed;
           setTurns(refreshed);
         }
-      } catch {
-        if (!mountedRef.current) return;
+      } catch (err) {
+        if (err instanceof Error && err.name === 'AbortError') return;
+        if (!mountedRef.current || sessionId !== draftSessionIdRef.current) return;
+        if (err instanceof VoiceRequestError && !err.classified.retryable) {
+          nonRetryableEditError = err;
+        }
         if (turnRevisionMapRef.current.get(turnId) === nextRev) {
           const refreshed = turnsRef.current.map((t) =>
             t.id === turnId
@@ -751,12 +1022,20 @@ function NewTicketInner() {
         }
       }
 
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || sessionId !== draftSessionIdRef.current) return;
+      if (nonRetryableEditError) {
+        if (editBatchId === draftSyncRequestIdRef.current) {
+          setDraftSyncStatus('error');
+          setVoiceError(nonRetryableEditError.classified.message);
+          setVoiceErrorKind(nonRetryableEditError.classified.kind);
+        }
+        return;
+      }
       if (editBatchId === draftSyncRequestIdRef.current) {
         void recalculateFromTurns(turnsRef.current);
       }
     },
-    [callExtractEndpoint, isGuest, recalculateFromTurns, storageMode]
+    [applyDraftState, callExtractEndpoint, isGuest, recalculateFromTurns, storageMode, timezone]
   );
 
   const handleDeleteTurn = useCallback(
@@ -792,13 +1071,21 @@ function NewTicketInner() {
     setManualConflicts([]);
     setResolvedConflictIds(new Set());
     setDraftSyncStatus('idle');
+    setLoadedFromDemoSample(true);
     setVoiceError(null);
-    setVoiceNotice('Loaded fictional demo sample locally (no AI call). Click Review ticket or Type instead to edit.');
+    setVoiceNotice('Loaded fictional demo sample locally (no AI call; excluded from real-account import). Click Review ticket or Type instead to edit.');
   }, [isGuest, storageMode]);
 
   // Audio transcription flow (reuses existing POST /api/voice/transcribe untouched)
   const transcribeRecordedBlob = useCallback(
-    async (blob: Blob, clipSpeaker: DraftTurnSpeaker, clipLang: SarvamSttLanguageCode) => {
+    async (
+      blob: Blob,
+      clipSpeaker: DraftTurnSpeaker,
+      clipLang: SarvamSttLanguageCode,
+      clipTargetField: IntakeQuestionTarget | null,
+      sessionId: number
+    ) => {
+      if (sessionId !== draftSessionIdRef.current) return;
       if (isGuest || storageMode === 'preview') {
         setRecordingState('idle');
         setVoiceError(
@@ -815,6 +1102,7 @@ function NewTicketInner() {
 
       setRecordingState('transcribing');
       setVoiceError(null);
+      setVoiceErrorKind(null);
       setVoiceNotice('Transcribing clip…');
 
       try {
@@ -824,29 +1112,45 @@ function NewTicketInner() {
         formData.append('file', blob, `instruction.${ext}`);
         formData.append('languageCode', clipLang);
 
-        const response = await fetch('/api/voice/transcribe', {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${token}`,
-          },
-          body: formData,
-        });
+        let response: Response;
+        try {
+          response = await fetch('/api/voice/transcribe', {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${token}`,
+            },
+            body: formData,
+          });
+        } catch {
+          throw new VoiceRequestError(
+            classifyVoiceApiError({
+              status: 0,
+              code: 'NETWORK_ERROR',
+              phase: 'transcribe',
+            })
+          );
+        }
 
         const payload = (await response.json().catch(() => ({}))) as {
           transcript?: string;
           detectedLanguageCode?: string;
           capturedAt?: string;
           error?: string;
+          code?: string;
         };
 
         if (!response.ok || !payload.transcript) {
-          throw new Error(
-            payload.error ||
-              'Could not transcribe the recording. Try again or use Type instead.'
+          throw new VoiceRequestError(
+            classifyVoiceApiError({
+              status: response.ok ? 422 : response.status,
+              code: payload.code,
+              serverError: payload.error,
+              phase: 'transcribe',
+            })
           );
         }
 
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || sessionId !== draftSessionIdRef.current) return;
 
         const captureIso = payload.capturedAt || new Date().toISOString();
         const detectedCode = payload.detectedLanguageCode || clipLang;
@@ -857,23 +1161,32 @@ function NewTicketInner() {
         setRecordingState('idle');
         setElapsedSeconds(0);
         setVoiceNotice(null);
+        setVoiceError(null);
+        setVoiceErrorKind(null);
 
         await appendAndProcessTurn({
           speaker: clipSpeaker,
           spokenLanguageCode: detectedCode,
           originalText: payload.transcript,
           capturedAt: captureIso,
+          ...(clipTargetField ? { answeredField: clipTargetField } : {}),
         });
       } catch (err) {
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || sessionId !== draftSessionIdRef.current) return;
         setRecordingState('idle');
         setElapsedSeconds(0);
         setVoiceNotice(null);
-        setVoiceError(
-          err instanceof Error
-            ? err.message
-            : 'Transcription failed. Try again or switch to Type instead.'
-        );
+        if (err instanceof VoiceRequestError) {
+          setVoiceError(err.classified.message);
+          setVoiceErrorKind(err.classified.kind);
+        } else {
+          setVoiceError(
+            err instanceof Error
+              ? err.message
+              : 'Transcription failed. Try again or switch to Type instead.'
+          );
+          setVoiceErrorKind('temporary');
+        }
       }
     },
     [appendAndProcessTurn, getAuthToken, isGuest, storageMode]
@@ -916,10 +1229,12 @@ function NewTicketInner() {
     setElapsedSeconds(0);
     setVoiceNotice('Recording cancelled. Microphone released.');
     setVoiceError(null);
+    setVoiceErrorKind(null);
   }, [releaseMicrophone]);
 
   const startRecording = useCallback(async () => {
     setVoiceError(null);
+    setVoiceErrorKind(null);
     setVoiceNotice(null);
 
     if (isGuest || storageMode === 'preview') {
@@ -932,17 +1247,25 @@ function NewTicketInner() {
       typeof navigator.mediaDevices.getUserMedia !== 'function' ||
       typeof MediaRecorder === 'undefined'
     ) {
-      setMicUnavailableReason(
-        'This browser does not support in-browser audio recording. Use Type instead or Paste / dictate below.'
-      );
+      setMicIssue({
+        kind: 'unsupported-browser',
+        title: 'In-browser recording is unavailable',
+        message:
+          'This browser does not support in-browser audio recording. Use Type instead or Paste / dictate below.',
+        canRetryMic: false,
+      });
       return;
     }
 
     const mimeType = pickSupportedRecorderMime();
     if (!mimeType) {
-      setMicUnavailableReason(
-        'No compatible audio recording format was found in this browser. Use Type instead or Paste / dictate below.'
-      );
+      setMicIssue({
+        kind: 'unsupported-browser',
+        title: 'Audio recording format unavailable',
+        message:
+          'No compatible audio recording format was found in this browser. Use Type instead or Paste / dictate below.',
+        canRetryMic: false,
+      });
       return;
     }
 
@@ -953,14 +1276,16 @@ function NewTicketInner() {
         return;
       }
 
-      setMicUnavailableReason(null);
+      setMicIssue(null);
       mediaStreamRef.current = stream;
       setActiveStream(stream);
       chunksRef.current = [];
       cancelledRef.current = false;
+      const recordingSessionId = draftSessionIdRef.current;
       recordedMimeRef.current = mimeType;
       recordingSpeakerRef.current = speaker;
       recordingLangRef.current = spokenLanguageCode;
+      recordingTargetFieldRef.current = activeQuestionRef.current?.targetField ?? null;
 
       let recorder: MediaRecorder;
       try {
@@ -980,10 +1305,11 @@ function NewTicketInner() {
 
       recorder.onerror = () => {
         releaseMicrophone();
-        if (mountedRef.current) {
+        if (mountedRef.current && recordingSessionId === draftSessionIdRef.current) {
           setRecordingState('idle');
           setElapsedSeconds(0);
           setVoiceError('Recording stopped unexpectedly. Try again or use Type instead.');
+          setVoiceErrorKind('temporary');
         }
       };
 
@@ -993,15 +1319,22 @@ function NewTicketInner() {
         const finalMime = recorder.mimeType || recordedMimeRef.current || 'audio/webm';
         const clipSpeaker = recordingSpeakerRef.current;
         const clipLang = recordingLangRef.current;
+        const clipTargetField = recordingTargetFieldRef.current;
         chunksRef.current = [];
         releaseMicrophone();
 
-        if (!mountedRef.current || wasCancelled) {
+        if (!mountedRef.current || wasCancelled || recordingSessionId !== draftSessionIdRef.current) {
           return;
         }
 
         const blob = new Blob(collectedChunks, { type: finalMime });
-        void transcribeRecordedBlob(blob, clipSpeaker, clipLang);
+        void transcribeRecordedBlob(
+          blob,
+          clipSpeaker,
+          clipLang,
+          clipTargetField,
+          recordingSessionId
+        );
       };
 
       recorder.start(250);
@@ -1021,17 +1354,12 @@ function NewTicketInner() {
       releaseMicrophone();
       setRecordingState('idle');
       setElapsedSeconds(0);
-      const mapped = mapMediaErrorMessage(err);
-      if (mapped.unavailable) {
-        setMicUnavailableReason(mapped.message);
-      } else {
-        setVoiceError(mapped.message);
-      }
+      setMicIssue(mapMediaErrorState(err));
     }
   }, [isGuest, releaseMicrophone, speaker, spokenLanguageCode, stopRecording, storageMode, transcribeRecordedBlob]);
 
   const handleRetryMic = useCallback(() => {
-    setMicUnavailableReason(null);
+    setMicIssue(null);
     void startRecording();
   }, [startRecording]);
 
@@ -1077,7 +1405,10 @@ function NewTicketInner() {
 
   // Field change handlers (mark edited fields dirty so recalculation preserves manual work)
   const markDirty = useCallback((field: MergeFieldKey) => {
-    dirtyFieldsRef.current.add(field);
+    if (!dirtyFieldsRef.current.has(field)) {
+      dirtyFieldsRef.current.add(field);
+      setDirtyFieldsState(new Set(dirtyFieldsRef.current));
+    }
   }, []);
 
   const handleGarmentChange = useCallback(
@@ -1149,9 +1480,14 @@ function NewTicketInner() {
   );
 
   const handleRemovePreservedPhrase = useCallback((phrase: string) => {
-    removedPhrasesRef.current.add(phrase.toLowerCase());
+    const key = normalizePreservedPhraseKey(phrase);
+    if (key) {
+      removedPhrasesRef.current.add(key);
+    }
     manualPhrasesRef.current.delete(phrase);
-    setPreservedPhrases((prev) => prev.filter((p) => p !== phrase));
+    setPreservedPhrases((prev) =>
+      prev.filter((p) => normalizePreservedPhraseKey(p) !== key && p !== phrase)
+    );
   }, []);
 
   const handleApplyCustomerReference = useCallback((value: string) => {
@@ -1213,6 +1549,7 @@ function NewTicketInner() {
         default:
           break;
       }
+      setDirtyFieldsState(new Set(dirtyFieldsRef.current));
 
       setResolvedConflictIds((prev) => {
         const next = new Set(prev);
@@ -1236,6 +1573,88 @@ function NewTicketInner() {
   }, []);
 
   const combinedTurns = useMemo(() => buildCombinedTurnsTranscript(turns), [turns]);
+
+  const activeQuestion = useMemo(() => {
+    const currentDraft: FormDraftState = {
+      customerReference,
+      garment,
+      alteration,
+      amount,
+      unit,
+      customUnit,
+      method,
+      pickupDeadline,
+      notes,
+      preservedPhrases,
+    };
+    return deriveNextIntakeQuestion({
+      draft: currentDraft,
+      extracted,
+      criticalConflicts,
+      turnsCount: turns.length,
+      dirtyFields: dirtyFieldsState,
+      ownerLanguage,
+    });
+  }, [
+    alteration,
+    amount,
+    criticalConflicts,
+    customUnit,
+    customerReference,
+    dirtyFieldsState,
+    extracted,
+    garment,
+    method,
+    notes,
+    ownerLanguage,
+    pickupDeadline,
+    preservedPhrases,
+    turns.length,
+    unit,
+  ]);
+
+  useEffect(() => {
+    activeQuestionRef.current = activeQuestion;
+  }, [activeQuestion]);
+
+  const draftPreview = useMemo(
+    () => ({
+      garment,
+      alteration,
+      amount,
+      unitDisplay: resolvedUnit,
+      method,
+      notes,
+      preservedPhrases,
+    }),
+    [alteration, amount, garment, method, notes, preservedPhrases, resolvedUnit]
+  );
+
+  const hasDraftContent = useMemo(() => {
+    return (
+      turns.length > 0 ||
+      Boolean(
+        customerReference.trim() ||
+          garment.trim() ||
+          alteration.trim() ||
+          amount.trim() ||
+          method.trim() ||
+          pickupDeadline.trim() ||
+          notes.trim() ||
+          preservedPhrases.length > 0
+      )
+    );
+  }, [
+    alteration,
+    amount,
+    customerReference,
+    garment,
+    method,
+    notes,
+    pickupDeadline,
+    preservedPhrases.length,
+    turns.length,
+  ]);
 
   const previewSummary = useMemo(() => {
     const clean = sanitizeAlterationFields({
@@ -1329,6 +1748,9 @@ function NewTicketInner() {
     try {
       const created = await createTicketWithRevision(storageMode, shop.shopId, {
         clientTicketId: clientTicketIdRef.current,
+        ...(storageMode === 'preview'
+          ? { localOrigin: loadedFromDemoSample ? 'guest-sample' : 'guest-created' }
+          : {}),
         customerName: '',
         customerReference: customerReference.trim(),
         ownerLanguage,
@@ -1343,7 +1765,11 @@ function NewTicketInner() {
         modeAction,
       });
 
-      await router.replace(`/tickets/${created.ticket.ticketId}`);
+      const createdTicketId = created.ticket.ticketId;
+      resetToBlankDraft();
+      submittingLockRef.current = false;
+      setSubmitting(null);
+      await router.replace(`/tickets/${createdTicketId}`);
     } catch (err) {
       setSaveError(
         err instanceof Error
@@ -1427,57 +1853,71 @@ function NewTicketInner() {
               </p>
             </div>
 
-            {/* Right: Mode switcher */}
-            {view === 'voice' && (
-              <button
-                type="button"
-                onClick={requestSwitchToManual}
-                className="fx-focus inline-flex min-h-[44px] shrink-0 items-center gap-1.5 rounded-[8px] border border-[var(--fx-ink)]/30 bg-[var(--fx-cream-card)] px-3 sm:px-3.5 py-2 text-xs sm:text-sm font-semibold text-[var(--fx-ink)] whitespace-nowrap transition-colors duration-150 hover:border-[var(--fx-ink)] hover:bg-[var(--fx-lilac)]/35"
-              >
-                <Keyboard className="h-4 w-4 text-[var(--fx-ink-muted)]" aria-hidden="true" />
-                <span>Type instead</span>
-              </button>
-            )}
+            {/* Right: Intentional Discard / New blank + Mode switcher */}
+            <div className="flex items-center gap-2 shrink-0">
+              {hasDraftContent && recordingState === 'idle' && !submitting && (
+                <button
+                  type="button"
+                  onClick={() => setPendingDiscard(true)}
+                  className="fx-focus inline-flex min-h-[44px] shrink-0 items-center gap-1.5 rounded-[8px] border border-[var(--fx-ink)]/25 bg-[var(--fx-cream)] px-2.5 sm:px-3 py-2 text-xs font-semibold text-[var(--fx-ink-muted)] whitespace-nowrap hover:border-[var(--fx-ink)] hover:text-[var(--fx-ink)]"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span className="hidden sm:inline">New blank</span>
+                  <span className="sm:hidden">Reset</span>
+                </button>
+              )}
 
-            {view === 'manual' && (
-              <button
-                type="button"
-                onClick={() => {
-                  setPreviousCaptureView('voice');
-                  setView('voice');
-                }}
-                className="fx-focus inline-flex min-h-[44px] shrink-0 items-center gap-1.5 rounded-[8px] border border-[var(--fx-ink)]/30 bg-[var(--fx-cream-card)] px-3 sm:px-3.5 py-2 text-xs sm:text-sm font-semibold text-[var(--fx-ink)] whitespace-nowrap transition-colors duration-150 hover:border-[var(--fx-ink)] hover:bg-[var(--fx-lilac)]/35"
-              >
-                <Mic className="h-4 w-4 text-[var(--fx-ink-muted)]" aria-hidden="true" />
-                <span>Back to voice</span>
-              </button>
-            )}
+              {view === 'voice' && (
+                <button
+                  type="button"
+                  onClick={requestSwitchToManual}
+                  className="fx-focus inline-flex min-h-[44px] shrink-0 items-center gap-1.5 rounded-[8px] border border-[var(--fx-ink)]/30 bg-[var(--fx-cream-card)] px-3 sm:px-3.5 py-2 text-xs sm:text-sm font-semibold text-[var(--fx-ink)] whitespace-nowrap transition-colors duration-150 hover:border-[var(--fx-ink)] hover:bg-[var(--fx-lilac)]/35"
+                >
+                  <Keyboard className="h-4 w-4 text-[var(--fx-ink-muted)]" aria-hidden="true" />
+                  <span>Type instead</span>
+                </button>
+              )}
 
-            {view === 'review' && (
-              <button
-                type="button"
-                onClick={() => {
-                  const target = previousCaptureView === 'voice' ? 'manual' : 'voice';
-                  setPreviousCaptureView(target);
-                  setView(target);
-                }}
-                className="fx-focus inline-flex min-h-[44px] shrink-0 items-center gap-1.5 rounded-[8px] border border-[var(--fx-ink)]/30 bg-[var(--fx-cream-card)] px-3 sm:px-3.5 py-2 text-xs sm:text-sm font-semibold text-[var(--fx-ink)] whitespace-nowrap transition-colors duration-150 hover:border-[var(--fx-ink)] hover:bg-[var(--fx-lilac)]/35"
-              >
-                {previousCaptureView === 'voice' ? (
-                  <>
-                    <Keyboard className="h-4 w-4 text-[var(--fx-ink-muted)]" aria-hidden="true" />
-                    <span className="hidden sm:inline">Manual view</span>
-                    <span className="sm:hidden">Manual</span>
-                  </>
-                ) : (
-                  <>
-                    <Mic className="h-4 w-4 text-[var(--fx-ink-muted)]" aria-hidden="true" />
-                    <span className="hidden sm:inline">Add voice</span>
-                    <span className="sm:hidden">Voice</span>
-                  </>
-                )}
-              </button>
-            )}
+              {view === 'manual' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPreviousCaptureView('voice');
+                    setView('voice');
+                  }}
+                  className="fx-focus inline-flex min-h-[44px] shrink-0 items-center gap-1.5 rounded-[8px] border border-[var(--fx-ink)]/30 bg-[var(--fx-cream-card)] px-3 sm:px-3.5 py-2 text-xs sm:text-sm font-semibold text-[var(--fx-ink)] whitespace-nowrap transition-colors duration-150 hover:border-[var(--fx-ink)] hover:bg-[var(--fx-lilac)]/35"
+                >
+                  <Mic className="h-4 w-4 text-[var(--fx-ink-muted)]" aria-hidden="true" />
+                  <span>Back to voice</span>
+                </button>
+              )}
+
+              {view === 'review' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = previousCaptureView === 'voice' ? 'manual' : 'voice';
+                    setPreviousCaptureView(target);
+                    setView(target);
+                  }}
+                  className="fx-focus inline-flex min-h-[44px] shrink-0 items-center gap-1.5 rounded-[8px] border border-[var(--fx-ink)]/30 bg-[var(--fx-cream-card)] px-3 sm:px-3.5 py-2 text-xs sm:text-sm font-semibold text-[var(--fx-ink)] whitespace-nowrap transition-colors duration-150 hover:border-[var(--fx-ink)] hover:bg-[var(--fx-lilac)]/35"
+                >
+                  {previousCaptureView === 'voice' ? (
+                    <>
+                      <Keyboard className="h-4 w-4 text-[var(--fx-ink-muted)]" aria-hidden="true" />
+                      <span className="hidden sm:inline">Manual view</span>
+                      <span className="sm:hidden">Manual</span>
+                    </>
+                  ) : (
+                    <>
+                      <Mic className="h-4 w-4 text-[var(--fx-ink-muted)]" aria-hidden="true" />
+                      <span className="hidden sm:inline">Add voice</span>
+                      <span className="sm:hidden">Voice</span>
+                    </>
+                  )}
+                </button>
+              )}
+            </div>
           </div>
         </header>
 
@@ -1494,14 +1934,28 @@ function NewTicketInner() {
               recordingState={recordingState}
               elapsedSeconds={elapsedSeconds}
               activeStream={activeStream}
-              micUnavailableReason={micUnavailableReason}
+              micUnavailableReason={micIssue?.message ?? null}
+              micIssue={micIssue}
               voiceError={voiceError}
+              voiceErrorKind={voiceErrorKind}
               voiceNotice={voiceNotice}
               draftSyncStatus={draftSyncStatus}
               combinedTranscriptLength={combinedTurns.length}
               turns={turns}
               timezone={timezone}
+              ownerLanguage={ownerLanguage}
               canReview={canReviewFromVoice}
+              draftPreview={draftPreview}
+              activeQuestion={activeQuestion}
+              onAnswerQuestion={(answer, targetField) =>
+                void appendAndProcessTurn({
+                  speaker,
+                  spokenLanguageCode,
+                  originalText: answer,
+                  capturedAt: new Date().toISOString(),
+                  answeredField: targetField,
+                })
+              }
               onStartRecording={() => void startRecording()}
               onStopRecording={() => stopRecording('user')}
               onCancelRecording={cancelRecording}
@@ -1512,6 +1966,7 @@ function NewTicketInner() {
                   spokenLanguageCode,
                   originalText: text,
                   capturedAt: new Date().toISOString(),
+                  ...(activeQuestion ? { answeredField: activeQuestion.targetField } : {}),
                 })
               }
               onEditTurn={(id, text) => void handleEditTurn(id, text)}
@@ -1614,6 +2069,46 @@ function NewTicketInner() {
                   className="fx-focus inline-flex min-h-[44px] w-full items-center justify-center rounded-[8px] border border-[var(--fx-ink)]/35 bg-white px-4 py-2.5 text-sm font-semibold text-[var(--fx-ink)] hover:border-[var(--fx-ink)]"
                 >
                   Keep recording
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+        {/* Intentional discard confirmation modal */}
+        {pendingDiscard && (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="discard-draft-title"
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4"
+          >
+            <div className="w-full max-w-md rounded-[12px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-cream-card)] p-5 sm:p-6 fx-editorial-shadow space-y-4">
+              <div className="space-y-1.5">
+                <h2
+                  id="discard-draft-title"
+                  className="text-lg font-extrabold tracking-[-0.02em] text-[var(--fx-ink)]"
+                >
+                  Start a blank ticket?
+                </h2>
+                <p className="text-sm leading-relaxed text-[var(--fx-ink-muted)]">
+                  This clears the current transcript and draft fields and starts a fresh ticket with a new ID.
+                </p>
+              </div>
+
+              <div className="flex flex-col gap-2.5 pt-1">
+                <button
+                  type="button"
+                  onClick={resetToBlankDraft}
+                  className="fx-focus inline-flex min-h-[44px] w-full items-center justify-center rounded-[8px] border-[1.5px] border-red-700 bg-red-50 px-4 py-2.5 text-sm font-bold text-red-900 hover:bg-red-100"
+                >
+                  Discard draft &amp; start blank
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPendingDiscard(false)}
+                  className="fx-focus inline-flex min-h-[44px] w-full items-center justify-center rounded-[8px] border border-[var(--fx-ink)]/35 bg-white px-4 py-2.5 text-sm font-semibold text-[var(--fx-ink)] hover:border-[var(--fx-ink)]"
+                >
+                  Keep editing current draft
                 </button>
               </div>
             </div>

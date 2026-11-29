@@ -27,6 +27,7 @@ const GROQ_ISO_LANGUAGE_MAP: Record<Exclude<SarvamSttLanguageCode, 'unknown'>, s
 
 export class TranscriptionConfigError extends Error {
   readonly status = 503;
+  readonly code = 'TRANSCRIPTION_NOT_CONFIGURED';
 
   constructor(
     message = 'Voice transcription is not configured yet on this server. You can continue typing, pasting, or dictating manually below.'
@@ -38,11 +39,13 @@ export class TranscriptionConfigError extends Error {
 
 export class TranscriptionUpstreamError extends Error {
   readonly status: number;
+  readonly code: string;
 
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, code = 'TRANSCRIPTION_UPSTREAM_ERROR') {
     super(message);
     this.name = 'TranscriptionUpstreamError';
     this.status = status;
+    this.code = code;
   }
 }
 
@@ -122,12 +125,14 @@ export async function transcribeAudioWithGroq(params: {
     if (err instanceof Error && err.name === 'AbortError') {
       throw new TranscriptionUpstreamError(
         504,
-        'Voice transcription took too long to respond. Please try again or type the instruction below.'
+        'Voice transcription took too long to respond. Please try again or type the instruction below.',
+        'UPSTREAM_TIMEOUT'
       );
     }
     throw new TranscriptionUpstreamError(
       502,
-      'Could not reach transcription services right now. Please try again or enter details manually.'
+      'Could not reach transcription services right now. Please try again or enter details manually.',
+      'GROQ_NETWORK_ERROR'
     );
   } finally {
     clearTimeout(timeout);
@@ -136,21 +141,24 @@ export async function transcribeAudioWithGroq(params: {
   if (response.status === 401 || response.status === 403) {
     throw new TranscriptionUpstreamError(
       502,
-      'Transcription service rejected the configured server credentials. You can still type or dictate below.'
+      'Transcription service rejected the configured server credentials. You can still type or dictate below.',
+      'GROQ_AUTH_ERROR'
     );
   }
 
   if (response.status === 429) {
     throw new TranscriptionUpstreamError(
       429,
-      'Voice transcription is temporarily rate-limited. Wait a moment or type the instruction below.'
+      'Voice transcription is temporarily rate-limited. Wait a moment or type the instruction below.',
+      'RATE_LIMITED'
     );
   }
 
   if (!response.ok) {
     throw new TranscriptionUpstreamError(
       502,
-      'Could not transcribe this recording right now. Please try a short, clear clip or type below.'
+      'Could not transcribe this recording right now. Please try a short, clear clip or type below.',
+      'GROQ_UPSTREAM_ERROR'
     );
   }
 
@@ -160,7 +168,8 @@ export async function transcribeAudioWithGroq(params: {
   } catch {
     throw new TranscriptionUpstreamError(
       502,
-      'Transcription service returned an invalid response. Please try again or type below.'
+      'Transcription service returned an invalid response. Please try again or type below.',
+      'GROQ_INVALID_JSON'
     );
   }
 
@@ -172,7 +181,8 @@ export async function transcribeAudioWithGroq(params: {
   if (!transcript) {
     throw new TranscriptionUpstreamError(
       422,
-      'No clear speech was detected in that clip. Try speaking closer to the mic or type below.'
+      'No clear speech was detected in that clip. Try speaking closer to the mic or type below.',
+      'NO_SPEECH_DETECTED'
     );
   }
 
@@ -184,6 +194,33 @@ export async function transcribeAudioWithGroq(params: {
   };
 }
 
+function getUpstreamStatus(err: unknown): number | null {
+  if (
+    err instanceof SarvamUpstreamError ||
+    err instanceof TranscriptionUpstreamError
+  ) {
+    return err.status;
+  }
+  return null;
+}
+
+function toTranscriptionUpstreamError(err: unknown): TranscriptionUpstreamError {
+  if (err instanceof TranscriptionUpstreamError) {
+    return err;
+  }
+  if (err instanceof SarvamUpstreamError) {
+    return new TranscriptionUpstreamError(err.status, err.message, err.code);
+  }
+  return new TranscriptionUpstreamError(
+    502,
+    'Could not transcribe this recording right now. Please try again or enter the instruction manually below.',
+    'TRANSCRIPTION_UPSTREAM_ERROR'
+  );
+}
+
+/**
+ * Transcribes short voice clips with Sarvam Saaras primary and Groq Whisper fallback.
+ */
 export async function transcribeAudioWithFallback(params: {
   audioBuffer: ArrayBuffer;
   mimeType: string;
@@ -215,9 +252,13 @@ export async function transcribeAudioWithFallback(params: {
   const deadlineAt = Date.now() + totalDeadlineMs;
   const safeFileName = sanitizeAudioFileName(params.fileName, params.mimeType);
 
-  let primaryError: unknown = null;
+  let lastError: unknown = null;
+  const noSpeechErrors: TranscriptionUpstreamError[] = [];
+  let attemptedCount = 0;
 
+  // Tier 1: Sarvam Saaras (primary for Tamil / Indian languages & codemix)
   if (hasSarvam && sarvamKey) {
+    attemptedCount += 1;
     const primaryTimeoutMs = hasGroq
       ? Math.min(
           params.sarvamPrimaryBudgetMs ?? PRIMARY_SARVAM_BUDGET_WITH_FALLBACK_MS,
@@ -240,30 +281,40 @@ export async function transcribeAudioWithFallback(params: {
         return sarvamResult;
       }
 
-      primaryError = new SarvamUpstreamError(
+      const emptyErr = new SarvamUpstreamError(
         422,
-        'No clear speech was detected in that clip. Try speaking closer to the mic or type below.'
+        'No clear speech was detected in that clip. Try speaking closer to the mic or type below.',
+        'NO_SPEECH_DETECTED'
       );
+      lastError = emptyErr;
+      noSpeechErrors.push(toTranscriptionUpstreamError(emptyErr));
     } catch (err) {
-      primaryError = err;
+      lastError = err;
+      if (getUpstreamStatus(err) === 422) {
+        noSpeechErrors.push(toTranscriptionUpstreamError(err));
+      }
     }
 
     if (!hasGroq) {
-      throw primaryError;
+      throw lastError;
     }
   }
 
+  // Tier 2: Groq Whisper fallback
   if (hasGroq && groqKey) {
     const remainingMs = deadlineAt - Date.now();
     if (remainingMs < MIN_FALLBACK_BUDGET_MS) {
       throw new TranscriptionUpstreamError(
         504,
-        'Voice transcription took too long to respond. Please try again or type the instruction below.'
+        'Voice transcription took too long to respond. Please try again or type the instruction below.',
+        'UPSTREAM_TIMEOUT'
       );
     }
 
+    attemptedCount += 1;
+
     try {
-      return await transcribeAudioWithGroq({
+      const groqResult = await transcribeAudioWithGroq({
         audioBuffer: params.audioBuffer,
         mimeType: params.mimeType,
         fileName: safeFileName,
@@ -272,24 +323,34 @@ export async function transcribeAudioWithFallback(params: {
         fetchImpl: params.fetchImpl,
         apiKey: groqKey,
       });
-    } catch (fallbackErr) {
-      if (
-        fallbackErr instanceof TranscriptionUpstreamError &&
-        primaryError instanceof SarvamUpstreamError &&
-        primaryError.status === 422 &&
-        fallbackErr.status === 422
-      ) {
-        throw fallbackErr;
+
+      if (groqResult.transcript.trim()) {
+        return groqResult;
       }
-      if (fallbackErr instanceof TranscriptionUpstreamError) {
-        throw fallbackErr;
-      }
-      throw new TranscriptionUpstreamError(
-        502,
-        'Could not transcribe this recording right now. Please try again or enter the instruction manually below.'
+
+      const emptyErr = new TranscriptionUpstreamError(
+        422,
+        'No clear speech was detected in that clip. Try speaking closer to the mic or type below.',
+        'NO_SPEECH_DETECTED'
       );
+      lastError = emptyErr;
+      noSpeechErrors.push(emptyErr);
+    } catch (err) {
+      lastError = err;
+      if (getUpstreamStatus(err) === 422) {
+        noSpeechErrors.push(toTranscriptionUpstreamError(err));
+      }
     }
   }
 
-  throw primaryError ?? new TranscriptionConfigError();
+  // If every attempted provider agreed no speech was detected, surface 422 clearly
+  if (noSpeechErrors.length > 0 && noSpeechErrors.length === attemptedCount) {
+    throw noSpeechErrors[noSpeechErrors.length - 1];
+  }
+
+  if (lastError) {
+    throw toTranscriptionUpstreamError(lastError);
+  }
+
+  throw new TranscriptionConfigError();
 }

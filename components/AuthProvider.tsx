@@ -54,7 +54,12 @@ interface AuthContextValue {
   authError: string | null;
   shopSetupError: ShopSetupError | null;
   retryingShopSetup: boolean;
+  signingInWithGoogle: boolean;
+  guestImportRequested: boolean;
   signInWithGoogle: () => Promise<boolean>;
+  signInFromGuestToKeepTickets: () => Promise<boolean>;
+  clearGuestImportRequest: () => void;
+  clearAuthError: () => void;
   enterGuestMode: () => Promise<boolean>;
   exitGuestMode: () => void;
   retryShopSetup: () => Promise<boolean>;
@@ -123,6 +128,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [authError, setAuthError] = useState<string | null>(null);
   const [shopSetupError, setShopSetupError] = useState<ShopSetupError | null>(null);
   const [retryingShopSetup, setRetryingShopSetup] = useState(false);
+  const [signingInWithGoogle, setSigningInWithGoogle] = useState(false);
+  const [guestImportRequested, setGuestImportRequested] = useState(false);
 
   const mountedRef = useRef(true);
   const activeUidRef = useRef<string | null>(null);
@@ -247,6 +254,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       return false;
     }
 
+    setSigningInWithGoogle(true);
     try {
       const credential = await signInWithPopup(services.auth, services.googleProvider);
       // Shares the exact same deduplicated shop setup call as onAuthStateChanged
@@ -255,10 +263,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       const code = extractFirestoreErrorCode(err);
       const msg = err instanceof Error ? err.message : String(err);
       if (msg.includes('popup-closed-by-user')) {
-        setAuthError('Sign-in popup was closed before completing. Please try again.');
+        setAuthError('Sign-in popup was closed before completing. Your local guest tickets are still saved here.');
       } else if (msg.includes('popup-blocked')) {
         setAuthError(
-          'Your browser blocked the sign-in popup. Allow popups for this site and try again.'
+          'Your browser blocked the sign-in popup. Allow popups for this site and try again — your local guest tickets are safe.'
         );
       } else if (msg.includes('unauthorized-domain')) {
         setAuthError(
@@ -266,12 +274,35 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         );
       } else {
         setAuthError(
-          `Unable to complete Google sign-in right now (${code}). Please try again.`
+          `Unable to complete Google sign-in right now (${code}). Your local guest tickets remain saved in this browser.`
         );
       }
       return false;
+    } finally {
+      if (mountedRef.current) {
+        setSigningInWithGoogle(false);
+      }
     }
   }, [initializeShopForUser]);
+
+  const signInFromGuestToKeepTickets = useCallback(async (): Promise<boolean> => {
+    setGuestImportRequested(true);
+    const ok = await signInWithGoogle();
+    // If Firebase sign-in itself never completed (popup closed/failed), stay in Guest mode and clear request flag.
+    // If Google auth succeeded but shop setup errored, keep guestImportRequested true so retryShopSetup still leads to Import Review.
+    if (!ok && !activeUidRef.current && mountedRef.current) {
+      setGuestImportRequested(false);
+    }
+    return ok;
+  }, [signInWithGoogle]);
+
+  const clearGuestImportRequest = useCallback((): void => {
+    setGuestImportRequested(false);
+  }, []);
+
+  const clearAuthError = useCallback((): void => {
+    setAuthError(null);
+  }, []);
 
   const enterGuestMode = useCallback(async (): Promise<boolean> => {
     // Real signed-in Firebase account always takes precedence over guest mode
@@ -344,7 +375,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setFirebaseShop(null);
     setShopSetupError(null);
     setAuthError(null);
-        setFirebaseStatus('signed-out');
+    setGuestImportRequested(false);
+    setFirebaseStatus('signed-out');
   }, []);
 
   const isGuest = !firebaseUser && firebaseStatus !== 'signed-in' && guestSession;
@@ -389,7 +421,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       authError,
       shopSetupError,
       retryingShopSetup,
+      signingInWithGoogle,
+      guestImportRequested,
       signInWithGoogle,
+      signInFromGuestToKeepTickets,
+      clearGuestImportRequest,
+      clearAuthError,
       enterGuestMode,
       exitGuestMode,
       retryShopSetup,
@@ -408,7 +445,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       authError,
       shopSetupError,
       retryingShopSetup,
+      signingInWithGoogle,
+      guestImportRequested,
       signInWithGoogle,
+      signInFromGuestToKeepTickets,
+      clearGuestImportRequest,
+      clearAuthError,
       enterGuestMode,
       exitGuestMode,
       retryShopSetup,

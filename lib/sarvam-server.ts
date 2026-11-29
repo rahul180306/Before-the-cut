@@ -3,6 +3,7 @@ import {
   fileExtensionForAudioMime,
   MAX_TRANSCRIPT_CHARS,
   normalizeExtractedDraft,
+  parseStrictJsonObject,
   type ExtractedVoiceDraft,
   type SarvamSttLanguageCode,
 } from './voice-intake.ts';
@@ -30,16 +31,18 @@ export class SarvamConfigError extends Error {
 
 export class SarvamUpstreamError extends Error {
   readonly status: number;
+  readonly code: string;
 
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, code = 'SARVAM_UPSTREAM_ERROR') {
     super(message);
     this.name = 'SarvamUpstreamError';
     this.status = status;
+    this.code = code;
   }
 }
 
-export function getSarvamApiKey(): string {
-  const key = process.env.SARVAM_API_KEY?.trim();
+export function getSarvamApiKey(explicitKey?: string): string {
+  const key = (explicitKey !== undefined ? explicitKey : process.env.SARVAM_API_KEY)?.trim();
   if (!key) {
     throw new SarvamConfigError();
   }
@@ -64,12 +67,14 @@ async function fetchWithTimeout(
     if (err instanceof Error && err.name === 'AbortError') {
       throw new SarvamUpstreamError(
         504,
-        'Sarvam took too long to respond. Please try again or edit the form manually.'
+        'Sarvam took too long to respond. Please try again or edit the form manually.',
+        'UPSTREAM_TIMEOUT'
       );
     }
     throw new SarvamUpstreamError(
       502,
-      'Could not reach Sarvam right now. Please try again or enter details manually.'
+      'Could not reach Sarvam right now. Please try again or enter details manually.',
+      'SARVAM_NETWORK_ERROR'
     );
   } finally {
     clearTimeout(timeout);
@@ -117,28 +122,43 @@ export async function transcribeAudioWithSarvam(params: {
   if (response.status === 401 || response.status === 403) {
     throw new SarvamUpstreamError(
       502,
-      'Sarvam rejected the configured server API key. Check SARVAM_API_KEY in your project secrets.'
+      'Sarvam rejected the configured server API key. Check SARVAM_API_KEY in your project secrets.',
+      'SARVAM_AUTH_ERROR'
     );
   }
 
   if (response.status === 429) {
     throw new SarvamUpstreamError(
       429,
-      'Voice transcription is temporarily rate-limited. Wait a moment or type the instruction below.'
+      'Voice transcription is temporarily rate-limited. Wait a moment or type the instruction below.',
+      'RATE_LIMITED'
     );
   }
 
   if (!response.ok) {
     throw new SarvamUpstreamError(
       502,
-      'Could not transcribe this recording. Please try a short, clear clip or type below.'
+      'Could not transcribe this recording. Please try a short, clear clip or type below.',
+      'SARVAM_UPSTREAM_ERROR'
     );
   }
 
-  const data = (await response.json()) as {
+  let data: {
     transcript?: unknown;
     language_code?: unknown;
   };
+  try {
+    data = (await response.json()) as {
+      transcript?: unknown;
+      language_code?: unknown;
+    };
+  } catch {
+    throw new SarvamUpstreamError(
+      502,
+      'Transcription service returned an invalid response. Please try again or type below.',
+      'SARVAM_INVALID_JSON'
+    );
+  }
 
   const transcript =
     typeof data?.transcript === 'string'
@@ -148,7 +168,8 @@ export async function transcribeAudioWithSarvam(params: {
   if (!transcript) {
     throw new SarvamUpstreamError(
       422,
-      'No clear speech was detected in that clip. Try speaking closer to the mic or type below.'
+      'No clear speech was detected in that clip. Try speaking closer to the mic or type below.',
+      'NO_SPEECH_DETECTED'
     );
   }
 
@@ -164,8 +185,11 @@ export async function translateTextWithSarvam(params: {
   text: string;
   sourceLanguageCode: string;
   targetOwnerLanguage: SupportedLanguage;
+  apiKey?: string;
+  timeoutMs?: number;
+  fetchImpl?: typeof fetch;
 }): Promise<{ translatedText: string; sourceLanguageCode: string }> {
-  const apiKey = getSarvamApiKey();
+  const apiKey = getSarvamApiKey(params.apiKey);
   const targetLanguageCode = params.targetOwnerLanguage === 'ta' ? 'ta-IN' : 'en-IN';
   const sourceLanguageCode =
     !params.sourceLanguageCode || params.sourceLanguageCode === 'unknown'
@@ -187,17 +211,46 @@ export async function translateTextWithSarvam(params: {
         model: SARVAM_TRANSLATE_MODEL,
       }),
     },
-    TRANSLATE_TIMEOUT_MS
+    params.timeoutMs ?? TRANSLATE_TIMEOUT_MS,
+    params.fetchImpl ?? fetch
   );
 
-  if (!response.ok) {
-    throw new SarvamUpstreamError(502, 'Translation could not be completed.');
+  if (response.status === 401 || response.status === 403) {
+    throw new SarvamUpstreamError(
+      502,
+      'Sarvam rejected the configured server API key. Check SARVAM_API_KEY in your project secrets.',
+      'SARVAM_AUTH_ERROR'
+    );
   }
 
-  const data = (await response.json()) as {
+  if (response.status === 429) {
+    throw new SarvamUpstreamError(
+      429,
+      'Translation is temporarily rate-limited. Wait a moment or edit manually.',
+      'RATE_LIMITED'
+    );
+  }
+
+  if (!response.ok) {
+    throw new SarvamUpstreamError(502, 'Translation could not be completed.', 'SARVAM_UPSTREAM_ERROR');
+  }
+
+  let data: {
     translated_text?: unknown;
     source_language_code?: unknown;
   };
+  try {
+    data = (await response.json()) as {
+      translated_text?: unknown;
+      source_language_code?: unknown;
+    };
+  } catch {
+    throw new SarvamUpstreamError(
+      502,
+      'Translation service returned an invalid response.',
+      'SARVAM_INVALID_JSON'
+    );
+  }
 
   const translatedText =
     typeof data?.translated_text === 'string' && data.translated_text.trim()
@@ -274,8 +327,11 @@ export async function extractAlterationWithSarvam(params: {
   wasTranslated: boolean;
   timezone: string;
   capturedAt: string;
+  apiKey?: string;
+  timeoutMs?: number;
+  fetchImpl?: typeof fetch;
 }): Promise<ExtractedVoiceDraft> {
-  const apiKey = getSarvamApiKey();
+  const apiKey = getSarvamApiKey(params.apiKey);
   const ownerLangName = params.ownerLanguage === 'ta' ? 'Tamil' : 'English';
 
   const userPrompt = [
@@ -311,47 +367,76 @@ export async function extractAlterationWithSarvam(params: {
         ],
       }),
     },
-    EXTRACT_TIMEOUT_MS
+    params.timeoutMs ?? EXTRACT_TIMEOUT_MS,
+    params.fetchImpl ?? fetch
   );
 
   if (response.status === 401 || response.status === 403) {
     throw new SarvamUpstreamError(
       502,
-      'Sarvam rejected the configured server API key. Check SARVAM_API_KEY in your project secrets.'
+      'Sarvam rejected the configured server API key. Check SARVAM_API_KEY in your project secrets.',
+      'SARVAM_AUTH_ERROR'
     );
   }
 
   if (response.status === 429) {
     throw new SarvamUpstreamError(
       429,
-      'Extraction is temporarily rate-limited. Wait a moment or complete the fields manually.'
+      'Extraction is temporarily rate-limited. Wait a moment or complete the fields manually.',
+      'RATE_LIMITED'
     );
   }
 
   if (!response.ok) {
     throw new SarvamUpstreamError(
       502,
-      'Could not extract ticket details right now. Your transcript is preserved — you can retry or fill the form manually.'
+      'Could not extract ticket details right now. Your transcript is preserved — you can retry or fill the form manually.',
+      'SARVAM_UPSTREAM_ERROR'
     );
   }
 
-  const data = (await response.json()) as {
+  let data: {
     choices?: Array<{
       message?: {
         content?: unknown;
       };
     }>;
   };
+  try {
+    data = (await response.json()) as {
+      choices?: Array<{
+        message?: {
+          content?: unknown;
+        };
+      }>;
+    };
+  } catch {
+    throw new SarvamUpstreamError(
+      502,
+      'Extraction returned an invalid response. Please retry or complete the fields manually.',
+      'SARVAM_INVALID_JSON'
+    );
+  }
 
   const content = data?.choices?.[0]?.message?.content;
   if (typeof content !== 'string' || !content.trim()) {
     throw new SarvamUpstreamError(
       502,
-      'Extraction returned an empty response. Please retry or complete the fields manually.'
+      'Extraction returned an empty response. Please retry or complete the fields manually.',
+      'SARVAM_EMPTY_RESPONSE'
     );
   }
 
-  return normalizeExtractedDraft(content, {
+  const parsedObject = parseStrictJsonObject(content);
+  if (!parsedObject) {
+    throw new SarvamUpstreamError(
+      502,
+      'Extraction returned malformed data. Please retry or complete the fields manually.',
+      'SARVAM_INVALID_JSON'
+    );
+  }
+
+  return normalizeExtractedDraft(parsedObject, {
     originalTranscript: params.originalTranscript,
     translatedText: params.translatedText,
     spokenLanguageCode: params.spokenLanguageCode,
