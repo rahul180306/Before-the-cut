@@ -4,15 +4,80 @@ import {
   transcribeAudioWithSarvam,
 } from './sarvam-server.ts';
 import {
+  GEMINI_TRANSCRIBE_MODEL,
+  GeminiAudioConfigError,
+  GeminiAudioUpstreamError,
+  transcribeAudioWithGemini,
+} from './gemini-audio-server.ts';
+import {
   fileExtensionForAudioMime,
   MAX_TRANSCRIPT_CHARS,
   type SarvamSttLanguageCode,
 } from './voice-intake.ts';
 
+export type VoiceSttProviderChoice = 'auto' | 'sarvam' | 'gemini' | 'groq';
+export type ResolvedVoiceSttProvider = 'sarvam' | 'gemini-3.5-transcribe' | 'groq';
+
+const VALID_PROVIDER_CHOICES: ReadonlySet<VoiceSttProviderChoice> = new Set([
+  'auto',
+  'sarvam',
+  'gemini',
+  'groq',
+]);
+
+export function isValidVoiceSttProviderChoice(raw: unknown): raw is VoiceSttProviderChoice {
+  if (typeof raw !== 'string') return false;
+  return VALID_PROVIDER_CHOICES.has(raw.trim().toLowerCase() as VoiceSttProviderChoice);
+}
+
+export function resolveVoiceSttProviderChoice(params?: {
+  requestProvider?: unknown;
+  envProvider?: string | undefined;
+}): {
+  choice: VoiceSttProviderChoice;
+  source: 'request' | 'env' | 'default';
+  invalidEnvValue: boolean;
+} {
+  if (typeof params?.requestProvider === 'string' && params.requestProvider.trim()) {
+    const cleanReq = params.requestProvider.trim().toLowerCase() as VoiceSttProviderChoice;
+    if (VALID_PROVIDER_CHOICES.has(cleanReq)) {
+      return { choice: cleanReq, source: 'request', invalidEnvValue: false };
+    }
+  }
+
+  const rawEnv =
+    params && 'envProvider' in params ? params.envProvider : process.env.VOICE_STT_PROVIDER;
+  const cleanEnv = (rawEnv ?? '').trim().toLowerCase();
+  if (!cleanEnv) {
+    return { choice: 'auto', source: 'default', invalidEnvValue: false };
+  }
+  if (VALID_PROVIDER_CHOICES.has(cleanEnv as VoiceSttProviderChoice)) {
+    return {
+      choice: cleanEnv as VoiceSttProviderChoice,
+      source: 'env',
+      invalidEnvValue: false,
+    };
+  }
+  // Invalid optional env value: safely default to 'auto' without failing requests or leaking secrets.
+  return { choice: 'auto', source: 'default', invalidEnvValue: true };
+}
+
+export function parseVoiceSttProviderChoice(
+  raw: unknown,
+  envProvider?: string | undefined
+): VoiceSttProviderChoice {
+  return resolveVoiceSttProviderChoice(
+    envProvider !== undefined
+      ? { requestProvider: raw, envProvider }
+      : { requestProvider: raw }
+  ).choice;
+}
+
 export const GROQ_TRANSCRIBE_URL = 'https://api.groq.com/openai/v1/audio/transcriptions';
 export const GROQ_STT_MODEL = 'whisper-large-v3-turbo';
 export const TOTAL_TRANSCRIBE_DEADLINE_MS = 22_000;
-export const PRIMARY_SARVAM_BUDGET_WITH_FALLBACK_MS = 12_000;
+export const PRIMARY_SARVAM_BUDGET_WITH_FALLBACK_MS = 11_000;
+export const GEMINI_STT_BUDGET_WITH_FALLBACK_MS = 10_000;
 export const MIN_FALLBACK_BUDGET_MS = 2_500;
 
 const GROQ_ISO_LANGUAGE_MAP: Record<Exclude<SarvamSttLanguageCode, 'unknown'>, string> = {
@@ -197,7 +262,8 @@ export async function transcribeAudioWithGroq(params: {
 function getUpstreamStatus(err: unknown): number | null {
   if (
     err instanceof SarvamUpstreamError ||
-    err instanceof TranscriptionUpstreamError
+    err instanceof TranscriptionUpstreamError ||
+    err instanceof GeminiAudioUpstreamError
   ) {
     return err.status;
   }
@@ -208,7 +274,7 @@ function toTranscriptionUpstreamError(err: unknown): TranscriptionUpstreamError 
   if (err instanceof TranscriptionUpstreamError) {
     return err;
   }
-  if (err instanceof SarvamUpstreamError) {
+  if (err instanceof SarvamUpstreamError || err instanceof GeminiAudioUpstreamError) {
     return new TranscriptionUpstreamError(err.status, err.message, err.code);
   }
   return new TranscriptionUpstreamError(
@@ -218,35 +284,80 @@ function toTranscriptionUpstreamError(err: unknown): TranscriptionUpstreamError 
   );
 }
 
+type InternalProviderKey = 'sarvam' | 'gemini' | 'groq';
+
+function resolveProviderOrder(preferred: VoiceSttProviderChoice): InternalProviderKey[] {
+  switch (preferred) {
+    case 'sarvam':
+      return ['sarvam', 'gemini', 'groq'];
+    case 'groq':
+      return ['groq', 'sarvam', 'gemini'];
+    case 'gemini':
+    case 'auto':
+    default:
+      // Default 'auto': prefer verified Gemini 3.5 Transcribe when GEMINI_API_KEY exists,
+      // then preserve the existing Sarvam -> Groq fallback chain.
+      return ['gemini', 'sarvam', 'groq'];
+  }
+}
+
 /**
- * Transcribes short voice clips with Sarvam Saaras primary and Groq Whisper fallback.
+ * Transcribes short voice clips with explicit server-side provider selection and fallback
+ * across Sarvam Saaras, Google Gemini 3.5 Transcribe (`gemini-3.5-transcribe`), and Groq Whisper.
  */
 export async function transcribeAudioWithFallback(params: {
   audioBuffer: ArrayBuffer;
   mimeType: string;
   fileName?: string;
   languageCode: SarvamSttLanguageCode;
+  preferredProvider?: VoiceSttProviderChoice;
+  envProvider?: string | undefined;
   totalDeadlineMs?: number;
   sarvamPrimaryBudgetMs?: number;
   fetchImpl?: typeof fetch;
   sarvamApiKey?: string;
+  geminiApiKey?: string;
   groqApiKey?: string;
-}): Promise<{ transcript: string; detectedLanguageCode: string }> {
+  geminiTranscribeImpl?: typeof transcribeAudioWithGemini;
+}): Promise<{
+  transcript: string;
+  detectedLanguageCode: string;
+  provider: ResolvedVoiceSttProvider;
+}> {
   const sarvamKey = (
     params.sarvamApiKey !== undefined ? params.sarvamApiKey : process.env.SARVAM_API_KEY
   )?.trim();
   const groqKey = (
     params.groqApiKey !== undefined ? params.groqApiKey : process.env.GROQ_API_KEY
   )?.trim();
+  const geminiKey = (
+    params.geminiApiKey !== undefined
+      ? params.geminiApiKey
+      : params.sarvamApiKey !== undefined && params.groqApiKey !== undefined
+        ? ''
+        : process.env.GEMINI_API_KEY
+  )?.trim();
 
   const hasSarvam = Boolean(sarvamKey);
+  const hasGemini = Boolean(geminiKey);
   const hasGroq = Boolean(groqKey);
 
-  if (!hasSarvam && !hasGroq) {
+  if (!hasSarvam && !hasGemini && !hasGroq) {
     throw new SarvamConfigError(
       'Voice transcription is not configured yet on this server. You can continue typing, pasting, or dictating manually below.'
     );
   }
+
+  const preferred =
+    params.preferredProvider ??
+    resolveVoiceSttProviderChoice(
+      'envProvider' in params ? { envProvider: params.envProvider } : undefined
+    ).choice;
+  const ordered = resolveProviderOrder(preferred).filter((p) => {
+    if (p === 'sarvam') return hasSarvam;
+    if (p === 'gemini') return hasGemini;
+    return hasGroq;
+  });
 
   const totalDeadlineMs = params.totalDeadlineMs ?? TOTAL_TRANSCRIBE_DEADLINE_MS;
   const deadlineAt = Date.now() + totalDeadlineMs;
@@ -256,54 +367,12 @@ export async function transcribeAudioWithFallback(params: {
   const noSpeechErrors: TranscriptionUpstreamError[] = [];
   let attemptedCount = 0;
 
-  // Tier 1: Sarvam Saaras (primary for Tamil / Indian languages & codemix)
-  if (hasSarvam && sarvamKey) {
-    attemptedCount += 1;
-    const primaryTimeoutMs = hasGroq
-      ? Math.min(
-          params.sarvamPrimaryBudgetMs ?? PRIMARY_SARVAM_BUDGET_WITH_FALLBACK_MS,
-          totalDeadlineMs
-        )
-      : totalDeadlineMs;
-
-    try {
-      const sarvamResult = await transcribeAudioWithSarvam({
-        audioBuffer: params.audioBuffer,
-        mimeType: params.mimeType,
-        fileName: safeFileName,
-        languageCode: params.languageCode,
-        timeoutMs: primaryTimeoutMs,
-        fetchImpl: params.fetchImpl,
-        apiKey: sarvamKey,
-      });
-
-      if (sarvamResult.transcript.trim()) {
-        return sarvamResult;
-      }
-
-      const emptyErr = new SarvamUpstreamError(
-        422,
-        'No clear speech was detected in that clip. Try speaking closer to the mic or type below.',
-        'NO_SPEECH_DETECTED'
-      );
-      lastError = emptyErr;
-      noSpeechErrors.push(toTranscriptionUpstreamError(emptyErr));
-    } catch (err) {
-      lastError = err;
-      if (getUpstreamStatus(err) === 422) {
-        noSpeechErrors.push(toTranscriptionUpstreamError(err));
-      }
-    }
-
-    if (!hasGroq) {
-      throw lastError;
-    }
-  }
-
-  // Tier 2: Groq Whisper fallback
-  if (hasGroq && groqKey) {
+  for (let i = 0; i < ordered.length; i += 1) {
+    const providerKey = ordered[i];
+    const hasRemainingFallback = i < ordered.length - 1;
     const remainingMs = deadlineAt - Date.now();
-    if (remainingMs < MIN_FALLBACK_BUDGET_MS) {
+
+    if (attemptedCount > 0 && remainingMs < MIN_FALLBACK_BUDGET_MS) {
       throw new TranscriptionUpstreamError(
         504,
         'Voice transcription took too long to respond. Please try again or type the instruction below.',
@@ -311,34 +380,91 @@ export async function transcribeAudioWithFallback(params: {
       );
     }
 
+    const budgetMs = hasRemainingFallback
+      ? Math.min(
+          providerKey === 'sarvam'
+            ? (params.sarvamPrimaryBudgetMs ?? PRIMARY_SARVAM_BUDGET_WITH_FALLBACK_MS)
+            : GEMINI_STT_BUDGET_WITH_FALLBACK_MS,
+          Math.max(MIN_FALLBACK_BUDGET_MS, remainingMs)
+        )
+      : Math.max(MIN_FALLBACK_BUDGET_MS, remainingMs);
+
     attemptedCount += 1;
 
     try {
-      const groqResult = await transcribeAudioWithGroq({
-        audioBuffer: params.audioBuffer,
-        mimeType: params.mimeType,
-        fileName: safeFileName,
-        languageCode: params.languageCode,
-        timeoutMs: remainingMs,
-        fetchImpl: params.fetchImpl,
-        apiKey: groqKey,
-      });
-
-      if (groqResult.transcript.trim()) {
-        return groqResult;
+      if (providerKey === 'sarvam' && sarvamKey) {
+        const res = await transcribeAudioWithSarvam({
+          audioBuffer: params.audioBuffer,
+          mimeType: params.mimeType,
+          fileName: safeFileName,
+          languageCode: params.languageCode,
+          timeoutMs: budgetMs,
+          fetchImpl: params.fetchImpl,
+          apiKey: sarvamKey,
+        });
+        if (res.transcript.trim()) {
+          return { ...res, provider: 'sarvam' };
+        }
+        const emptyErr = new SarvamUpstreamError(
+          422,
+          'No clear speech was detected in that clip. Try speaking closer to the mic or type below.',
+          'NO_SPEECH_DETECTED'
+        );
+        lastError = emptyErr;
+        noSpeechErrors.push(toTranscriptionUpstreamError(emptyErr));
+      } else if (providerKey === 'gemini') {
+        const geminiFn = params.geminiTranscribeImpl ?? transcribeAudioWithGemini;
+        const res = await geminiFn({
+          audioBuffer: params.audioBuffer,
+          mimeType: params.mimeType,
+          languageCode: params.languageCode,
+          timeoutMs: budgetMs,
+          apiKey: geminiKey,
+        });
+        if (res.transcript.trim()) {
+          return { ...res, provider: GEMINI_TRANSCRIBE_MODEL };
+        }
+        const emptyErr = new GeminiAudioUpstreamError(
+          422,
+          'No clear speech was detected in that clip. Try speaking closer to the mic or type below.',
+          'NO_SPEECH_DETECTED'
+        );
+        lastError = emptyErr;
+        noSpeechErrors.push(toTranscriptionUpstreamError(emptyErr));
+      } else if (providerKey === 'groq' && groqKey) {
+        const res = await transcribeAudioWithGroq({
+          audioBuffer: params.audioBuffer,
+          mimeType: params.mimeType,
+          fileName: safeFileName,
+          languageCode: params.languageCode,
+          timeoutMs: budgetMs,
+          fetchImpl: params.fetchImpl,
+          apiKey: groqKey,
+        });
+        if (res.transcript.trim()) {
+          return { ...res, provider: 'groq' };
+        }
+        const emptyErr = new TranscriptionUpstreamError(
+          422,
+          'No clear speech was detected in that clip. Try speaking closer to the mic or type below.',
+          'NO_SPEECH_DETECTED'
+        );
+        lastError = emptyErr;
+        noSpeechErrors.push(emptyErr);
       }
-
-      const emptyErr = new TranscriptionUpstreamError(
-        422,
-        'No clear speech was detected in that clip. Try speaking closer to the mic or type below.',
-        'NO_SPEECH_DETECTED'
-      );
-      lastError = emptyErr;
-      noSpeechErrors.push(emptyErr);
     } catch (err) {
+      if (err instanceof GeminiAudioConfigError && hasRemainingFallback) {
+        lastError = err;
+        continue;
+      }
       lastError = err;
       if (getUpstreamStatus(err) === 422) {
         noSpeechErrors.push(toTranscriptionUpstreamError(err));
+      }
+      if (!hasRemainingFallback) {
+        if (ordered.length === 1 && err instanceof SarvamUpstreamError) {
+          throw err;
+        }
       }
     }
   }
@@ -349,6 +475,9 @@ export async function transcribeAudioWithFallback(params: {
   }
 
   if (lastError) {
+    if (ordered.length === 1 && lastError instanceof SarvamUpstreamError) {
+      throw lastError;
+    }
     throw toTranscriptionUpstreamError(lastError);
   }
 

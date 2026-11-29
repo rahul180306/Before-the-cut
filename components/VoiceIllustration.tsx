@@ -32,18 +32,21 @@ function pickListener(excludeId: string, avoidId?: string): Listener {
 }
 
 import { SITE_CONTENT } from '@/lib/content';
+import { useLocale } from '@/components/LocaleProvider';
 
 export function VoiceIllustration() {
+  const { t } = useLocale();
   const {
     regionLabel,
-    cardLabel,
     languageDirection,
     spokenSlip,
     understoodSlip,
     waveformBars,
   } = SITE_CONTENT.voiceIllustration;
+  const cardLabel = t('landing.voiceCardLabel');
   void languageDirection;
   void spokenSlip;
+  void understoodSlip;
 
   const [index, setIndex] = useState(0);
   const [paused, setPaused] = useState(false);
@@ -70,8 +73,7 @@ export function VoiceIllustration() {
     setListener((current) => (current.id === active.id ? pickListener(active.id) : current));
   }, [active.id]);
 
-  const captionPrefix =
-    understoodSlip.caption.split('·')[0]?.trim() ?? 'Understood';
+  const captionPrefix = t('landing.voiceUnderstoodPrefix');
 
   return (
     <figure
@@ -124,7 +126,7 @@ export function VoiceIllustration() {
               className="absolute -top-[7px] left-6 h-3 w-3 rotate-45 border-l-[1.5px] border-t-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-cream)]"
             />
             <p className="text-[12px] xl:text-[13px] font-medium text-[var(--fx-ink-muted)] mb-1.5">
-              Spoken · {active.name}
+              {t('landing.voiceSpokenPrefix')} · {active.name}
             </p>
             <AnimatePresence mode="wait" initial={false}>
               <motion.p
@@ -164,7 +166,7 @@ export function VoiceIllustration() {
                   className="fx-focus rounded-[6px] border-[1.5px] border-[var(--fx-ink)] px-2 py-[2px] text-[11px] font-semibold text-[var(--fx-ink)] transition-colors duration-150 hover:bg-[var(--fx-lilac)]"
                 >
                   <span aria-hidden="true" className="mr-1">↻</span>
-                  their language
+                  {t('landing.voiceTheirLanguage')}
                 </button>
               </div>
               <AnimatePresence mode="wait" initial={false}>

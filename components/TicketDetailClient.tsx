@@ -26,9 +26,13 @@ import {
   RefreshCw,
   RotateCcw,
   Trash2,
+  WifiOff,
 } from 'lucide-react';
 import { useAuth } from '@/components/AuthProvider';
+import { useLocale } from '@/components/LocaleProvider';
+import { useOnlineStatus } from '@/lib/use-online-status';
 import { ProtectedWorkspaceShell } from './ProtectedWorkspaceShell';
+import { AskLunaWidget } from '@/components/assistant/AskLunaWidget';
 import {
   addTicketRevision,
   confirmTicketRevision,
@@ -38,8 +42,11 @@ import {
   reopenTicket,
 } from '@/lib/ticket-store';
 import {
-  formatPickupDeadlineDisplay,
-  formatShopTimestamp,
+  formatLocaleDateTime,
+  formatLocalePickupDeadline,
+  formatTicketStatusLabel,
+} from '@/lib/i18n/locales';
+import {
   sanitizeAlterationFields,
   StaleRevisionError,
   toDatetimeLocalValue,
@@ -80,6 +87,9 @@ function revisionStatusStyle(status: RevisionStatus): string {
 function TicketDetailInner({ ticketId }: { ticketId: string }) {
   const router = useRouter();
   const { shop, storageMode, isGuest } = useAuth();
+  const { t } = useLocale();
+  const isOnline = useOnlineStatus();
+  const isOfflineReadOnly = !isGuest && !isOnline;
 
   const [detail, setDetail] = useState<TicketDetail | null>(null);
   const [loading, setLoading] = useState(true);
@@ -198,7 +208,7 @@ function TicketDetailInner({ ticketId }: { ticketId: string }) {
       >
         <Loader2 className="h-6 w-6 animate-spin text-[var(--fx-ink)]" aria-hidden="true" />
         <p className="mt-3 text-sm font-semibold text-[var(--fx-ink-muted)]">
-          Loading ticket details...
+          {t('ticketDetail.loading')}
         </p>
       </div>
     );
@@ -209,19 +219,19 @@ function TicketDetailInner({ ticketId }: { ticketId: string }) {
       <div className="mx-auto max-w-[820px] px-4 py-14 sm:px-8">
         <div className="rounded-[12px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-cream-card)] p-8 text-center fx-editorial-shadow-sm">
           <h1 className="text-xl font-extrabold text-[var(--fx-ink)]">
-            Ticket not found
+            {t('ticketDetail.notFoundTitle')}
           </h1>
           <p className="mt-2 text-sm text-[var(--fx-ink-muted)]">
             {isGuest
-              ? `This ticket does not exist in your local guest demo workspace (${shop.shopCode}).`
-              : `This ticket does not exist under your signed-in shop (${shop.shopCode}).`}
+              ? t('ticketDetail.notFoundGuest', { shopCode: shop.shopCode })
+              : t('ticketDetail.notFoundShop', { shopCode: shop.shopCode })}
           </p>
           <Link
             href="/dashboard"
             className="fx-focus mt-5 inline-flex items-center gap-2 rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-ink)] px-5 py-2.5 text-sm font-bold text-[var(--fx-cream)]"
           >
             <ArrowLeft className="h-4 w-4" aria-hidden="true" />
-            <span>Back to dashboard</span>
+            <span>{t('common.backToQueue')}</span>
           </Link>
         </div>
       </div>
@@ -386,7 +396,6 @@ function TicketDetailInner({ ticketId }: { ticketId: string }) {
   };
 
   const handleDelete = async () => {
-    if (!window.confirm(`Delete ticket ${ticket.ticketNumber}? This can't be undone.`)) return;
     setActionBusy('delete');
     setActionError(null);
     setActionSuccess(null);
@@ -403,6 +412,7 @@ function TicketDetailInner({ ticketId }: { ticketId: string }) {
     <TicketDetailView
       shop={shop}
       detail={detail}
+      isOfflineReadOnly={isOfflineReadOnly}
       actionBusy={actionBusy}
       staleConflictMessage={staleConflictMessage}
       actionError={actionError}
@@ -456,6 +466,7 @@ export interface CorrectionFormValues {
 export interface TicketDetailViewProps {
   shop: Pick<ShopProfile, 'timezone'>;
   detail: TicketDetail;
+  isOfflineReadOnly?: boolean;
   actionBusy: TicketActionBusy;
   staleConflictMessage: string | null;
   actionError: string | null;
@@ -477,6 +488,7 @@ export interface TicketDetailViewProps {
 export function TicketDetailView({
   shop,
   detail,
+  isOfflineReadOnly = false,
   actionBusy,
   staleConflictMessage,
   actionError,
@@ -494,6 +506,8 @@ export function TicketDetailView({
   onDelete,
 }: TicketDetailViewProps) {
   const reduce = useReducedMotion();
+  const { locale, t } = useLocale();
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
   const { ticket, revisions } = detail;
   const currentRevision = revisions[0] ?? null;
   const previousRevision = revisions[1] ?? null;
@@ -502,10 +516,21 @@ export function TicketDetailView({
     ticket.confirmedRevisionNumber === viewedRevisionNumber &&
     (ticket.status === 'Ready for work' || ticket.status === 'Completed');
   const referenceLabel =
-    ticket.customerReference || ticket.customerName || 'Walk-in customer';
+    ticket.customerReference || ticket.customerName || t('common.walkIn');
+  const mutationsDisabled = actionBusy !== null || isOfflineReadOnly;
 
   return (
-    <div className="mx-auto max-w-[1160px] px-4 py-8 sm:px-8 sm:py-10 lg:px-12 space-y-7">
+    <div className="mx-auto max-w-[1160px] px-4 py-8 pb-20 sm:px-8 sm:py-10 lg:px-12 space-y-7">
+      {isOfflineReadOnly && (
+        <div
+          role="status"
+          className="flex items-center gap-2.5 rounded-[10px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-gold)]/35 px-4 py-3 text-xs sm:text-sm font-bold text-[var(--fx-ink)]"
+        >
+          <WifiOff className="h-4 w-4 shrink-0" aria-hidden="true" />
+          <span>{t('ticketDetail.offlineBanner')}</span>
+        </div>
+      )}
+
       {/* Top breadcrumb + refresh */}
       <div className="flex items-center justify-between gap-4">
         <Link
@@ -513,7 +538,7 @@ export function TicketDetailView({
           className="fx-focus inline-flex items-center gap-1.5 text-sm font-semibold text-[var(--fx-ink-muted)] hover:text-[var(--fx-ink)]"
         >
           <ArrowLeft className="h-4 w-4" aria-hidden="true" />
-          <span>Back to dashboard</span>
+          <span>{t('common.backToQueue')}</span>
         </Link>
 
         <button
@@ -526,7 +551,7 @@ export function TicketDetailView({
             className={`h-3.5 w-3.5 ${actionBusy === 'refresh' ? 'animate-spin' : ''}`}
             aria-hidden="true"
           />
-          <span>Refresh</span>
+          <span>{t('common.retry')}</span>
         </button>
       </div>
 
@@ -553,7 +578,7 @@ export function TicketDetailView({
                 ticket.status
               )}`}
             >
-              {ticket.status}
+              {formatTicketStatusLabel(ticket.status, locale)}
             </span>
             <span className="text-xs font-semibold tabular-nums text-[var(--fx-ink-muted)]">
               Viewing Rev #{viewedRevisionNumber}
@@ -571,8 +596,9 @@ export function TicketDetailView({
           {ticket.status !== 'Completed' && (
             <button
               type="button"
+              disabled={isOfflineReadOnly}
               onClick={onToggleCorrecting}
-              className="fx-focus inline-flex items-center gap-2 rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-cream-card)] px-4 py-2.5 text-sm font-bold text-[var(--fx-ink)] whitespace-nowrap hover:bg-[var(--fx-lilac)]"
+              className="fx-focus inline-flex items-center gap-2 rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-cream-card)] px-4 py-2.5 text-sm font-bold text-[var(--fx-ink)] whitespace-nowrap hover:bg-[var(--fx-lilac)] disabled:opacity-55"
             >
               <Pencil className="h-4 w-4" aria-hidden="true" />
               <span>{correcting ? 'Close correction form' : 'Add correction'}</span>
@@ -582,7 +608,7 @@ export function TicketDetailView({
           {!isConfirmedAtViewed && ticket.status !== 'Completed' && (
             <button
               type="button"
-              disabled={actionBusy !== null}
+              disabled={mutationsDisabled}
               onClick={() => onConfirm()}
               className="fx-focus inline-flex items-center gap-2 rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-ink)] px-5 py-2.5 text-sm font-bold text-[var(--fx-cream)] whitespace-nowrap transition-all hover:-translate-y-0.5 hover:shadow-[3px_3px_0_0_var(--fx-gold)] disabled:opacity-55"
             >
@@ -598,7 +624,7 @@ export function TicketDetailView({
           {ticket.status === 'Ready for work' && isConfirmedAtViewed && (
             <button
               type="button"
-              disabled={actionBusy !== null}
+              disabled={mutationsDisabled}
               onClick={() => onMarkCompleted()}
               className="fx-focus inline-flex items-center gap-2 rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-[#DDF4DF] px-4 py-2.5 text-sm font-bold text-[#173A1D] whitespace-nowrap disabled:opacity-55"
             >
@@ -614,7 +640,7 @@ export function TicketDetailView({
           {ticket.status === 'Completed' && (
             <button
               type="button"
-              disabled={actionBusy !== null}
+              disabled={mutationsDisabled}
               onClick={() => onReopen()}
               className="fx-focus inline-flex items-center gap-2 rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-ink)] px-5 py-2.5 text-sm font-bold text-[var(--fx-cream)] whitespace-nowrap transition-all hover:-translate-y-0.5 hover:shadow-[3px_3px_0_0_var(--fx-gold)] disabled:opacity-55"
             >
@@ -629,8 +655,8 @@ export function TicketDetailView({
 
           <button
             type="button"
-            disabled={actionBusy !== null}
-            onClick={() => onDelete()}
+            disabled={mutationsDisabled}
+            onClick={() => setConfirmDeleteOpen(true)}
             className="fx-focus inline-flex items-center gap-2 rounded-[8px] border-[1.5px] border-red-800/40 bg-[var(--fx-cream-card)] px-4 py-2.5 text-sm font-bold text-red-800 whitespace-nowrap hover:border-red-800 hover:bg-red-50 disabled:opacity-55"
           >
             {actionBusy === 'delete' ? (
@@ -638,10 +664,18 @@ export function TicketDetailView({
             ) : (
               <Trash2 className="h-4 w-4" aria-hidden="true" />
             )}
-            <span>Delete</span>
+            <span>{t('dashboard.deleteTicket')}</span>
           </button>
         </div>
       </div>
+
+      {/* Ticket-scoped Ask Luna assistant & live contextual summary */}
+      <AskLunaWidget
+        key={ticket.ticketId}
+        ticket={ticket}
+        shopTimezone={shop.timezone}
+        isOfflineReadOnly={isOfflineReadOnly}
+      />
 
       {/* Stale confirmation conflict banner */}
       {staleConflictMessage && (
@@ -711,7 +745,7 @@ export function TicketDetailView({
                 {previousRevision.instructionSummary}
               </p>
               <p className="mt-2 text-xs tabular-nums text-[var(--fx-ink-muted)]">
-                Captured: {formatShopTimestamp(previousRevision.instructionAt, shop.timezone)}
+                Captured: {formatLocaleDateTime(previousRevision.instructionAt, locale, shop.timezone)}
               </p>
             </div>
 
@@ -733,7 +767,7 @@ export function TicketDetailView({
                 {currentRevision.instructionSummary}
               </p>
               <p className="mt-2 text-xs tabular-nums text-[var(--fx-ink-muted)]">
-                Captured: {formatShopTimestamp(currentRevision.instructionAt, shop.timezone)}
+                Captured: {formatLocaleDateTime(currentRevision.instructionAt, locale, shop.timezone)}
               </p>
             </div>
           </div>
@@ -893,7 +927,7 @@ export function TicketDetailView({
               </button>
               <button
                 type="submit"
-                disabled={actionBusy !== null}
+                disabled={mutationsDisabled}
                 className="fx-focus inline-flex items-center gap-2 rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-ink)] px-5 py-2.5 text-sm font-bold text-[var(--fx-cream)] disabled:opacity-55"
               >
                 {actionBusy === 'correct' && (
@@ -968,18 +1002,21 @@ export function TicketDetailView({
           <div className="grid grid-cols-1 gap-3 border-t border-[var(--fx-ink-line)] pt-4 sm:grid-cols-2 text-xs sm:text-sm">
             <div className="flex items-center gap-2 tabular-nums">
               <Clock className="h-4 w-4 shrink-0 text-[var(--fx-ink-muted)]" aria-hidden="true" />
-              <span className="text-[var(--fx-ink-muted)]">Instruction captured:</span>
+              <span className="text-[var(--fx-ink-muted)]">{t('dashboard.instructionReceived')}:</span>
               <strong className="text-[var(--fx-ink)]">
-                {formatShopTimestamp(ticket.instructionAt, shop.timezone)}
+                {formatLocaleDateTime(ticket.instructionAt, locale, shop.timezone)}
               </strong>
             </div>
             <div className="flex items-center gap-2 tabular-nums">
               <CalendarClock className="h-4 w-4 shrink-0 text-[var(--fx-ink-muted)]" aria-hidden="true" />
-              <span className="text-[var(--fx-ink-muted)]">Pickup deadline:</span>
+              <span className="text-[var(--fx-ink-muted)]">{t('dashboard.pickupDue')}:</span>
               <strong className="text-[var(--fx-ink)]">
-                {ticket.pickupDeadline
-                  ? formatPickupDeadlineDisplay(ticket.pickupDeadline, shop.timezone)
-                  : 'Not set'}
+                {formatLocalePickupDeadline(
+                  ticket.pickupDeadline,
+                  locale,
+                  shop.timezone,
+                  t('common.notSet')
+                )}
               </strong>
             </div>
           </div>
@@ -1032,7 +1069,7 @@ export function TicketDetailView({
                   </span>
                 </div>
                 <span className="text-xs tabular-nums text-[var(--fx-ink-muted)]">
-                  Captured {formatShopTimestamp(rev.instructionAt, shop.timezone)}
+                  Captured {formatLocaleDateTime(rev.instructionAt, locale, shop.timezone)}
                 </span>
               </div>
 
@@ -1042,13 +1079,53 @@ export function TicketDetailView({
 
               {rev.confirmedAt && (
                 <p className="mt-1.5 text-xs tabular-nums text-[var(--fx-ink-muted)]">
-                  Previously confirmed at {formatShopTimestamp(rev.confirmedAt, shop.timezone)}
+                  Previously confirmed at {formatLocaleDateTime(rev.confirmedAt, locale, shop.timezone)}
                 </p>
               )}
             </motion.li>
           ))}
         </ol>
       </section>
+
+      {confirmDeleteOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="ticket-detail-delete-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4"
+        >
+          <div className="w-full max-w-sm rounded-[12px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-cream-card)] p-5 sm:p-6 fx-editorial-shadow space-y-4">
+            <h2
+              id="ticket-detail-delete-title"
+              className="text-base font-extrabold text-[var(--fx-ink)]"
+            >
+              {t('dashboard.deleteTicket')}
+            </h2>
+            <p className="text-sm leading-relaxed text-[var(--fx-ink-muted)]">
+              {t('dashboard.deleteConfirm', { ticketNumber: ticket.ticketNumber })}
+            </p>
+            <div className="flex items-center justify-end gap-2.5 pt-1">
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteOpen(false)}
+                className="fx-focus min-h-[44px] rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-transparent px-4 py-2 text-sm font-semibold text-[var(--fx-ink)]"
+              >
+                {t('common.cancel')}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setConfirmDeleteOpen(false);
+                  onDelete();
+                }}
+                className="fx-focus min-h-[44px] rounded-[8px] border-[1.5px] border-red-800 bg-red-700 px-4 py-2 text-sm font-bold text-white hover:bg-red-800"
+              >
+                {t('dashboard.deleteTicket')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -12,6 +12,7 @@ import {
   isGuestSessionFlagSet,
   setGuestSessionFlag,
 } from './lib/guest-session.ts';
+import { MESSAGES_EN } from './lib/i18n/messages-en.ts';
 import type { TicketRecord } from './lib/types.ts';
 
 interface ResolveHookContext {
@@ -294,12 +295,15 @@ test('security and isolation invariants: guest CTA placement, zero hardcoded fir
   const headerSrc = readProjectFile('components/WorkspaceHeader.tsx');
 
   // SignInClient places Continue as guest immediately after Continue with Google, with short description
-  const googleIdx = signInSrc.indexOf('Continue with Google');
-  const guestIdx = signInSrc.indexOf('Continue as guest');
-  const helperIdx = signInSrc.indexOf('Explore a demo workspace without an account.');
+  const googleIdx = signInSrc.indexOf("t('signIn.continueGoogle')");
+  const guestIdx = signInSrc.indexOf("t('signIn.continueGuest')");
+  const helperIdx = signInSrc.indexOf("t('signIn.guestHint')");
   assert.equal(googleIdx > -1, true, 'Continue with Google button must exist');
   assert.equal(guestIdx > googleIdx, true, 'Continue as guest must appear below Continue with Google');
   assert.equal(helperIdx > guestIdx, true, 'Guest helper line must appear below Continue as guest');
+  assert.equal(MESSAGES_EN['signIn.continueGoogle'], 'Continue with Google');
+  assert.equal(MESSAGES_EN['signIn.continueGuest'], 'Continue as guest');
+  assert.equal(MESSAGES_EN['signIn.guestHint'], 'Explore a demo workspace without an account.');
 
   // Guest button must NOT be disabled by !firebaseAvailable
   const guestButtonBlock = signInSrc.slice(guestIdx - 400, guestIdx + 120);
@@ -341,8 +345,10 @@ test('security and isolation invariants: guest CTA placement, zero hardcoded fir
   assert.match(newTicketSrc, /startRecording[\s\S]*if \(isGuest \|\| storageMode === 'preview'\)/);
 
   // WorkspaceHeader marks Guest demo and provides Exit guest mode calling exitGuestMode (not signOut)
-  assert.match(headerSrc, /Guest demo/);
-  assert.match(headerSrc, /Exit guest mode/);
+  assert.match(headerSrc, /t\('header\.guestDemo'\)/);
+  assert.match(headerSrc, /t\('header\.exitGuestMode'\)/);
+  assert.equal(MESSAGES_EN['header.guestDemo'], 'Guest demo');
+  assert.equal(MESSAGES_EN['header.exitGuestMode'], 'Exit guest mode');
   assert.match(headerSrc, /exitGuestMode\(\)/);
 });
 

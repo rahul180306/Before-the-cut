@@ -267,6 +267,16 @@ export async function createLunaChatCompletion(
     };
   }
 
+  const contentType = (response.headers.get('content-type') || '').toLowerCase();
+  if (contentType && !contentType.includes('json')) {
+    throw new ExplabsUpstreamError(
+      502,
+      'Experiential gateway returned a non-JSON response. Please retry shortly.',
+      'EXPLABS_INVALID_JSON',
+      true
+    );
+  }
+
   let data: Record<string, unknown>;
   try {
     const parsed: unknown = await response.json();

@@ -34,6 +34,11 @@ import {
   isGuestSessionFlagSet,
   setGuestSessionFlag,
 } from '@/lib/guest-session';
+import {
+  getActiveOfflineUid,
+  setActiveOfflineSession,
+  wipeOfflineQueueAndBroadcast,
+} from '@/lib/offline-queue-db';
 
 export interface ShopSetupError {
   code: string;
@@ -173,6 +178,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const initializeShopForUser = useCallback(async (user: User): Promise<boolean> => {
+    const previousStoredUid = getActiveOfflineUid();
+    if (previousStoredUid && previousStoredUid !== user.uid) {
+      void wipeOfflineQueueAndBroadcast('ACCOUNT_SWITCH', previousStoredUid);
+    }
+    setActiveOfflineSession(user.uid);
+
     activeUidRef.current = user.uid;
     // Real Firebase account always takes precedence over any local guest demo flag
     clearGuestSessionFlag();
@@ -362,10 +373,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, [firebaseUser, initializeShopForUser]);
 
   const signOut = useCallback(async (): Promise<void> => {
+    const previousUid = activeUidRef.current ?? firebaseUser?.uid ?? null;
     const services = getFirebaseServices();
     if (services && services.auth.currentUser) {
       await firebaseSignOut(services.auth);
     }
+    await wipeOfflineQueueAndBroadcast('SIGN_OUT', previousUid);
     clearGuestSessionFlag();
     activeUidRef.current = null;
     setFirebaseUser(null);
@@ -377,7 +390,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setAuthError(null);
     setGuestImportRequested(false);
     setFirebaseStatus('signed-out');
-  }, []);
+  }, [firebaseUser?.uid]);
 
   const isGuest = !firebaseUser && firebaseStatus !== 'signed-in' && guestSession;
   const storageMode: StorageMode = isGuest ? 'preview' : 'firebase';

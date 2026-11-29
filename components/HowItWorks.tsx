@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from 'react';
 import { motion, useMotionValue, useScroll, useTransform, useReducedMotion, type MotionValue } from 'motion/react';
 import { SITE_CONTENT, type StepItem } from '@/lib/content';
 import { Reveal } from './MotionWrapper';
+import { useLocale } from '@/components/LocaleProvider';
 
 const IMAGES: Record<StepItem['id'], string> = {
   measure: '/assets/steps/measure.png',
@@ -107,19 +108,59 @@ function StepBubble({ step }: { step: StepItem }) {
 }
 
 function Heading() {
-  const { kicker, heading } = SITE_CONTENT.howItWorks;
+  const { t } = useLocale();
   return (
     <div className="max-w-xl text-left">
-      <p className="text-[13px] sm:text-[15px] font-semibold tracking-[0.04em] text-[var(--fx-ink-muted)] mb-2.5">{kicker}</p>
-      <h2 id="how-it-works-heading" className="text-[32px] sm:text-[42px] xl:text-[50px] font-extrabold tracking-[-0.03em] leading-[1.05] text-[var(--fx-ink)]">
-        {heading}
+      <p className="text-[13px] sm:text-[15px] font-semibold tracking-[0.04em] text-[var(--fx-ink-muted)] mb-2.5">
+        {t('landing.howKicker')}
+      </p>
+      <h2 id="how-it-works-heading" className="text-[32px] sm:text-[42px] xl:text-[50px] font-extrabold tracking-[-0.03em] leading-[1.08] text-[var(--fx-ink)]">
+        {t('landing.howHeading')}
       </h2>
     </div>
   );
 }
 
-function HorizontalSteps() {
-  const { steps } = SITE_CONTENT.howItWorks;
+function useLocalizedSteps(): StepItem[] {
+  const { t } = useLocale();
+  const base = SITE_CONTENT.howItWorks.steps;
+  return [
+    {
+      ...base[0],
+      title: t('landing.step1Title'),
+      description: t('landing.step1Desc'),
+      roles: [t('landing.step1Role1'), t('landing.step1Role2')],
+      stat: { value: base[0].stat.value, label: t('landing.step1Stat') },
+      next: t('landing.step1Next'),
+    },
+    {
+      ...base[1],
+      title: t('landing.step2Title'),
+      description: t('landing.step2Desc'),
+      roles: [t('landing.step2Role1'), t('landing.step2Role2')],
+      stat: { value: base[1].stat.value, label: t('landing.step2Stat') },
+      next: t('landing.step2Next'),
+    },
+    {
+      ...base[2],
+      title: t('landing.step3Title'),
+      description: t('landing.step3Desc'),
+      roles: [t('landing.step3Role1'), t('landing.step3Role2')],
+      stat: { value: base[2].stat.value, label: t('landing.step3Stat') },
+      next: t('landing.step3Next'),
+    },
+    {
+      ...base[3],
+      title: t('landing.step4Title'),
+      description: t('landing.step4Desc'),
+      roles: [t('landing.step4Role1'), t('landing.step4Role2')],
+      stat: { value: base[3].stat.value, label: t('landing.step4Stat') },
+      next: t('landing.step4Next'),
+    },
+  ];
+}
+
+function HorizontalSteps({ steps }: { steps: StepItem[] }) {
   const ref = useRef<HTMLDivElement>(null);
   const { scrollYProgress } = useScroll({ target: ref, offset: ['start start', 'end end'] });
   const x = useTransform(scrollYProgress, [0, 1], ['0%', `-${((steps.length - 1) / steps.length) * 100}%`]);
@@ -154,7 +195,8 @@ function HorizontalSteps() {
 }
 
 export function HowItWorks() {
-  const { id, steps } = SITE_CONTENT.howItWorks;
+  const { id } = SITE_CONTENT.howItWorks;
+  const steps = useLocalizedSteps();
   const desktop = useIsDesktop();
   const reduced = useReducedMotion();
   const horizontal = desktop && !reduced;
@@ -162,7 +204,7 @@ export function HowItWorks() {
   return (
     <section id={id} aria-labelledby="how-it-works-heading" className="scroll-mt-16 border-t border-[var(--fx-ink-line)]">
       {horizontal ? (
-        <HorizontalSteps />
+        <HorizontalSteps steps={steps} />
       ) : (
         <div className="mx-auto max-w-[1600px] px-4 sm:px-8 py-20 sm:py-24">
           <Reveal><div className="mb-12"><Heading /></div></Reveal>

@@ -61,6 +61,11 @@ export async function verifyFirebaseIdToken(
       throw new ServerAuthError(401, 'Your shop session could not be verified. Please sign in again.');
     }
 
+    const contentType = (response.headers.get('content-type') || '').toLowerCase();
+    if (contentType && !contentType.includes('json')) {
+      throw new ServerAuthError(502, 'Authentication service returned an unexpected response. Please try again.');
+    }
+
     const data = (await response.json()) as IdentityToolkitLookupResponse;
     const user = Array.isArray(data?.users) ? data.users[0] : undefined;
 

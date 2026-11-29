@@ -20,6 +20,8 @@ import { useAuth } from '@/components/AuthProvider';
 import { TailorShears } from '@/components/signin/TailorShears';
 import { GoogleMark } from '@/components/signin/GoogleMark';
 import { CutLineFrame, SignInDecor, TapeStrip, TicketPreview, VoiceBubble } from '@/components/signin/SignInExtras';
+import { useLocale } from '@/components/LocaleProvider';
+import { LanguageSwitcher } from '@/components/LanguageSwitcher';
 
 function SignInInner() {
   const {
@@ -36,6 +38,7 @@ function SignInInner() {
     retryShopSetup,
     signOut,
   } = useAuth();
+  const { t } = useLocale();
   const router = useRouter();
   const searchParams = useSearchParams();
   const nextPath = safeWorkspaceNextPath(searchParams.get('next'));
@@ -73,11 +76,11 @@ function SignInInner() {
   };
 
   if (decision.action === 'loading') {
-    return <AuthLoadingScreen label="Loading Before the Cut…" />;
+    return <AuthLoadingScreen label={t('common.loadingWorkspace')} />;
   }
 
   if (decision.action === 'redirect') {
-    return <AuthLoadingScreen label="Opening your workspace…" />;
+    return <AuthLoadingScreen label={t('signIn.openingWorkspace')} />;
   }
 
   const isSignedInNeedsSetup = Boolean(status === 'signed-in' && firebaseUser && !shop);
@@ -85,21 +88,24 @@ function SignInInner() {
   return (
     <div className="h-dvh overflow-hidden flex flex-col bg-[var(--fx-cream)] text-[var(--fx-ink)]">
       <header className="border-b border-[var(--fx-ink-line)] bg-[var(--fx-cream)]">
-        <div className="mx-auto flex h-16 sm:h-[72px] max-w-[1600px] items-center justify-between px-4 sm:px-8 lg:px-12 xl:px-14">
+        <div className="mx-auto flex min-h-16 sm:min-h-[72px] max-w-[1600px] items-center justify-between gap-3 px-4 py-2 sm:px-8 lg:px-12 xl:px-14">
           <Link
             href="/"
-            className="fx-focus inline-flex items-center py-1 transition-opacity hover:opacity-85"
+            className="fx-focus inline-flex items-center py-1 transition-opacity hover:opacity-85 shrink-0"
           >
             <img src={beforeTheCutLogo} alt="Before the Cut" referrerPolicy="no-referrer" className="h-9 sm:h-11 w-auto object-contain" />
           </Link>
 
-          <Link
-            href="/"
-            className="fx-focus inline-flex items-center gap-1.5 text-sm font-semibold text-[var(--fx-ink-muted)] hover:text-[var(--fx-ink)] whitespace-nowrap"
-          >
-            <ArrowLeft className="h-4 w-4" aria-hidden="true" />
-            <span>Back to overview</span>
-          </Link>
+          <div className="flex items-center gap-2.5 sm:gap-4 shrink-0">
+            <LanguageSwitcher compact />
+            <Link
+              href="/"
+              className="fx-focus inline-flex items-center gap-1.5 text-xs sm:text-sm font-semibold text-[var(--fx-ink-muted)] hover:text-[var(--fx-ink)] whitespace-nowrap"
+            >
+              <ArrowLeft className="h-4 w-4 shrink-0" aria-hidden="true" />
+              <span className="hidden xs:inline sm:inline">{t('common.backToOverview')}</span>
+            </Link>
+          </div>
         </div>
       </header>
 
@@ -109,30 +115,30 @@ function SignInInner() {
         <div className="grid w-full max-w-4xl grid-cols-1 gap-8 lg:grid-cols-12 lg:items-center">
           <div className="space-y-5 lg:col-span-6">
             <p className="text-xs font-bold uppercase tracking-[0.08em] text-[var(--fx-ink-muted)]">
-              Before the Cut · FlowerX
+              {t('signIn.eyebrow')}
             </p>
-            <h1 className="text-[clamp(2rem,4vw,3.2rem)] font-extrabold leading-[1.06] tracking-[-0.03em] text-[var(--fx-ink)] text-balance">
-              Open your shop{' '}
-              <span className="font-serif italic font-normal text-[1.08em]">
-                workspace.
+            <h1 className="text-[clamp(1.9rem,3.8vw,3.1rem)] font-extrabold leading-[1.1] tracking-[-0.03em] text-[var(--fx-ink)] text-balance">
+              {t('signIn.headingLead')}{' '}
+              <span className="font-serif italic font-normal text-[1.06em]">
+                {t('signIn.headingAccent')}
               </span>
             </h1>
             <p className="text-[15px] sm:text-base leading-[1.68] text-[var(--fx-ink-muted)]">
-              Sign in with your Google account to create or reopen your private shop profile in Before the Cut.
+              {t('signIn.subtitle')}
             </p>
 
             <ul className="space-y-2.5 pt-1 text-sm text-[var(--fx-ink)]/90">
               <li className="flex items-start gap-2.5">
                 <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-[var(--fx-ink)]" aria-hidden="true" />
-                <span>Your shop profile is scoped strictly to your authenticated Google account.</span>
+                <span>{t('signIn.bullet1')}</span>
               </li>
               <li className="flex items-start gap-2.5">
                 <Smartphone className="mt-0.5 h-4 w-4 shrink-0 text-[var(--fx-ink)]" aria-hidden="true" />
-                <span>Session persists across page reloads so you stay signed in between visits.</span>
+                <span>{t('signIn.bullet2')}</span>
               </li>
               <li className="flex items-start gap-2.5">
                 <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-[var(--fx-ink)]" aria-hidden="true" />
-                <span>Generates a readable Shop ID ready for upcoming voice and ticket workflows.</span>
+                <span>{t('signIn.bullet3')}</span>
               </li>
             </ul>
             <VoiceBubble />
@@ -152,7 +158,7 @@ function SignInInner() {
                     />
                     <div>
                       <h2 className="text-xl font-extrabold tracking-[-0.02em] text-[var(--fx-ink)]">
-                        Finish shop setup
+                        {t('signIn.finishSetupTitle')}
                       </h2>
                       <p className="mt-1 text-sm text-[var(--fx-ink-muted)]">
                         {shopSetupError.message}
@@ -161,7 +167,11 @@ function SignInInner() {
                   </div>
 
                   <p className="rounded-[8px] border border-[var(--fx-ink)]/20 bg-white px-3.5 py-2.5 font-mono text-xs font-semibold text-[var(--fx-ink)]">
-                    Diagnostic code: {shopSetupError.code} ({shopSetupError.operation} on shops/&#123;uid&#125;)
+                    {t('shell.diagnosticLabel', {
+                      code: shopSetupError.code,
+                      operation: shopSetupError.operation,
+                      uid: '{uid}',
+                    })}
                   </p>
 
                   <div className="flex flex-wrap items-center gap-3 pt-1">
@@ -177,7 +187,7 @@ function SignInInner() {
                         <RotateCcw className="h-4 w-4 text-[var(--fx-gold)]" aria-hidden="true" />
                       )}
                       <span>
-                        {retryingShopSetup ? 'Retrying shop setup...' : 'Retry shop setup'}
+                        {retryingShopSetup ? t('signIn.retryingSetup') : t('signIn.retrySetup')}
                       </span>
                     </button>
 
@@ -187,17 +197,17 @@ function SignInInner() {
                       className="fx-focus inline-flex items-center justify-center gap-1.5 rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-transparent px-4 py-3 text-sm font-semibold text-[var(--fx-ink)] hover:bg-[var(--fx-lilac)]/50"
                     >
                       <LogOut className="h-4 w-4" aria-hidden="true" />
-                      <span>Sign out</span>
+                      <span>{t('common.signOut')}</span>
                     </button>
                   </div>
                 </div>
               ) : (
                 <>
                   <h2 className="text-xl font-extrabold tracking-[-0.02em] text-[var(--fx-ink)]">
-                    Shop owner sign-in
+                    {t('signIn.cardTitle')}
                   </h2>
                   <p className="mt-1.5 text-sm text-[var(--fx-ink-muted)]">
-                    Use your Google account to access your protected dashboard.
+                    {t('signIn.cardSubtitle')}
                   </p>
 
                   <div className="mt-6 space-y-3">
@@ -215,10 +225,10 @@ function SignInInner() {
                       )}
                       <span>
                         {signingIn || isSignedInNeedsSetup
-                          ? 'Setting up your shop...'
+                          ? t('signIn.settingUpShop')
                           : status === 'loading'
-                            ? 'Checking session...'
-                            : 'Continue with Google'}
+                            ? t('signIn.checkingSession')
+                            : t('signIn.continueGoogle')}
                       </span>
                     </button>
 
@@ -232,10 +242,10 @@ function SignInInner() {
                         {enteringGuest && (
                           <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
                         )}
-                        <span>{enteringGuest ? 'Opening guest demo...' : 'Continue as guest'}</span>
+                        <span>{enteringGuest ? t('signIn.openingGuest') : t('signIn.continueGuest')}</span>
                       </button>
                       <p className="text-center text-xs text-[var(--fx-ink-muted)]">
-                        Explore a demo workspace without an account.
+                        {t('signIn.guestHint')}
                       </p>
                     </div>
 
@@ -244,7 +254,7 @@ function SignInInner() {
                         role="alert"
                         className="rounded-[8px] border border-[var(--fx-ink)]/25 bg-[var(--fx-gold)]/20 px-3.5 py-2.5 text-xs font-medium text-[var(--fx-ink)]"
                       >
-                        Firebase Authentication is not configured in this environment.
+                        {t('signIn.firebaseNotConfigured')}
                       </p>
                     )}
 

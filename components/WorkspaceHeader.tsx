@@ -1,11 +1,12 @@
 "use client";
 
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import Link from 'next/link';
-import { usePathname } from 'next/navigation';
+import { usePathname, useRouter } from 'next/navigation';
 import {
   ChevronDown,
   CloudUpload,
+  HardDrive,
   LayoutDashboard,
   Loader2,
   LogIn,
@@ -14,10 +15,38 @@ import {
   User as UserIcon,
   X,
 } from 'lucide-react';
-import { useRouter } from 'next/navigation';
 const beforeTheCutLogo = '/before-the-cut-logo.png';
 import { useAuth } from '@/components/AuthProvider';
+import { useLocale } from '@/components/LocaleProvider';
+import { LanguageSwitcher } from '@/components/LanguageSwitcher';
+import { PWAInstallButton } from '@/components/PWAInstallButton';
 import { getGuestImportInventory } from '@/lib/ticket-store';
+import {
+  isIndexedDBSupported,
+  isTrustedOfflineEnabledForUid,
+  setTrustedOfflineEnabledForUid,
+  subscribeOfflineSessionWipe,
+  wipeOfflineQueueAndBroadcast,
+} from '@/lib/offline-queue-db';
+
+const emptySubscribe = () => () => {};
+
+function subscribeTrustedOfflineStore(onChange: () => void): () => void {
+  if (typeof window === 'undefined') return () => {};
+  const onChanged = () => onChange();
+  window.addEventListener('btc:trusted-offline-changed', onChanged);
+  window.addEventListener('storage', onChanged);
+  const unsubWipe = subscribeOfflineSessionWipe((evt) => {
+    if (evt.type === 'SIGN_OUT' || evt.type === 'ACCOUNT_SWITCH' || evt.type === 'TRUST_REVOKED') {
+      onChange();
+    }
+  });
+  return () => {
+    window.removeEventListener('btc:trusted-offline-changed', onChanged);
+    window.removeEventListener('storage', onChanged);
+    unsubWipe();
+  };
+}
 
 export function WorkspaceHeader() {
   const {
@@ -30,6 +59,7 @@ export function WorkspaceHeader() {
     exitGuestMode,
     saveShopDetails,
   } = useAuth();
+  const { t } = useLocale();
   const pathname = usePathname();
   const router = useRouter();
 
@@ -41,6 +71,20 @@ export function WorkspaceHeader() {
   const [saveError, setSaveError] = useState<string | null>(null);
   const [pendingGuestImportCount, setPendingGuestImportCount] = useState(0);
   const menuRef = useRef<HTMLDivElement>(null);
+
+  const signedInUid = !isGuest && firebaseUser ? firebaseUser.uid : null;
+
+  const idbSupported = useSyncExternalStore(
+    emptySubscribe,
+    () => isIndexedDBSupported(),
+    () => true
+  );
+
+  const trustedOffline = useSyncExternalStore(
+    subscribeTrustedOfflineStore,
+    () => (signedInUid ? isTrustedOfflineEnabledForUid(signedInUid) : false),
+    () => false
+  );
 
   useEffect(() => {
     function handleOutsideClick(event: MouseEvent) {
@@ -84,7 +128,7 @@ export function WorkspaceHeader() {
       setEditOpen(false);
     } catch (err) {
       setSaveError(
-        err instanceof Error ? err.message : 'Unable to save shop details.'
+        err instanceof Error ? err.message : t('header.unableSaveShop')
       );
     } finally {
       setSaving(false);
@@ -106,6 +150,22 @@ export function WorkspaceHeader() {
     const ok = await signInFromGuestToKeepTickets();
     if (ok && pathname !== '/dashboard') {
       router.push('/dashboard');
+    }
+  };
+
+  const handleToggleTrustedOffline = async () => {
+    if (!signedInUid || !idbSupported) return;
+    const nextValue = !trustedOffline;
+    setTrustedOfflineEnabledForUid(signedInUid, nextValue);
+    if (!nextValue) {
+      await wipeOfflineQueueAndBroadcast('TRUST_REVOKED', signedInUid);
+    }
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(
+        new CustomEvent('btc:trusted-offline-changed', {
+          detail: { enabled: nextValue, uid: signedInUid },
+        })
+      );
     }
   };
 
@@ -136,12 +196,12 @@ export function WorkspaceHeader() {
   return (
     <>
       <header className="sticky top-0 z-30 w-full border-b border-[var(--fx-ink-line)] bg-[var(--fx-cream)]/95 backdrop-blur-sm">
-        <div className="mx-auto flex min-h-16 sm:min-h-[72px] max-w-[1440px] items-center justify-between gap-3 sm:gap-6 px-4 py-2.5 sm:px-8 lg:px-12">
-          {/* Left: Scissors logo + single shop identity (wraps cleanly on phones without pushing controls offscreen) */}
-          <div className="flex min-w-0 flex-1 items-center gap-3 sm:gap-5">
+        <div className="mx-auto flex min-h-16 sm:min-h-[72px] max-w-[1440px] items-center justify-between gap-2.5 sm:gap-5 px-4 py-2.5 sm:px-8 lg:px-12">
+          {/* Left: Scissors logo + single shop identity */}
+          <div className="flex min-w-0 flex-1 items-center gap-2.5 sm:gap-5">
             <Link
               href="/dashboard"
-              aria-label="Before the Cut — Dashboard"
+              aria-label={`Before the Cut — ${t('header.ticketsDashboard')}`}
               className="fx-focus inline-flex shrink-0 items-center py-1 transition-opacity hover:opacity-85"
             >
               <img src={beforeTheCutLogo} alt="Before the Cut" referrerPolicy="no-referrer" className="h-8 sm:h-10 w-auto object-contain" />
@@ -162,135 +222,187 @@ export function WorkspaceHeader() {
                 </p>
                 {isGuest && (
                   <span className="inline-flex items-center rounded-[5px] border border-[var(--fx-ink)]/40 bg-[var(--fx-gold)]/55 px-1.5 py-0.5 text-[10px] font-extrabold uppercase tracking-[0.04em] text-[var(--fx-ink)]">
-                    Guest demo
+                    {t('header.guestDemo')}
                   </span>
                 )}
               </div>
             </div>
           </div>
 
-          {/* Right: Single Account menu holding owner details, shop edit, and Sign out */}
-          <div ref={menuRef} className="relative shrink-0">
-            <button
-              type="button"
-              aria-expanded={menuOpen}
-              aria-haspopup="menu"
-              onClick={handleToggleMenu}
-              className="fx-focus inline-flex min-h-[44px] items-center gap-2 rounded-[8px] border border-[var(--fx-ink)]/30 bg-[var(--fx-cream-card)] px-3.5 py-2 text-sm font-semibold text-[var(--fx-ink)] whitespace-nowrap transition-colors duration-150 hover:border-[var(--fx-ink)] hover:bg-[var(--fx-lilac)]/35"
-            >
-              <UserIcon className="h-4 w-4 shrink-0 text-[var(--fx-ink-muted)]" aria-hidden="true" />
-              <span>{isGuest ? 'Guest demo' : 'Account'}</span>
-              <ChevronDown
-                className={`h-4 w-4 shrink-0 text-[var(--fx-ink-muted)] transition-transform duration-150 ${
-                  menuOpen ? 'rotate-180' : ''
-                }`}
-                aria-hidden="true"
-              />
-            </button>
+          {/* Right: Language switcher + Account menu */}
+          <div className="flex shrink-0 items-center gap-2 sm:gap-3">
+            <LanguageSwitcher compact />
 
-            {menuOpen && (
-              <div
-                role="menu"
-                aria-label={isGuest ? 'Guest demo menu' : 'Shop account menu'}
-                className="absolute right-0 mt-2 w-[min(19rem,calc(100vw-2rem))] rounded-[12px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-cream-card)] p-4 fx-editorial-shadow-sm"
+            <div ref={menuRef} className="relative shrink-0">
+              <button
+                type="button"
+                aria-expanded={menuOpen}
+                aria-haspopup="menu"
+                onClick={handleToggleMenu}
+                className="fx-focus inline-flex min-h-[44px] items-center gap-2 rounded-[8px] border border-[var(--fx-ink)]/30 bg-[var(--fx-cream-card)] px-3 sm:px-3.5 py-2 text-sm font-semibold text-[var(--fx-ink)] whitespace-nowrap transition-colors duration-150 hover:border-[var(--fx-ink)] hover:bg-[var(--fx-lilac)]/35"
               >
-                <div className="space-y-1 border-b border-[var(--fx-ink-line)] pb-3.5">
-                  <p className="text-xs font-semibold text-[var(--fx-ink-muted)]">
-                    {isGuest ? 'Guest demo · Local browser only' : 'Signed-in account'}
-                  </p>
-                  <p className="text-sm font-bold text-[var(--fx-ink)] break-words">
-                    {shop.ownerName}
-                  </p>
-                  <p className="text-xs text-[var(--fx-ink-muted)] break-words">
-                    {shop.shopName}
-                  </p>
-                  <p className="pt-0.5 font-mono text-xs font-semibold tabular-nums text-[var(--fx-ink)]">
-                    {shop.shopCode} · {shop.timezone}
-                  </p>
-                </div>
+                <UserIcon className="h-4 w-4 shrink-0 text-[var(--fx-ink-muted)]" aria-hidden="true" />
+                <span className="hidden xs:inline sm:inline">
+                  {isGuest ? t('header.guestDemo') : t('header.account')}
+                </span>
+                <ChevronDown
+                  className={`h-4 w-4 shrink-0 text-[var(--fx-ink-muted)] transition-transform duration-150 ${
+                    menuOpen ? 'rotate-180' : ''
+                  }`}
+                  aria-hidden="true"
+                />
+              </button>
 
-                <div className="mt-2.5 flex flex-col gap-1">
-                  {!isDashboard && (
-                    <Link
-                      role="menuitem"
-                      href="/dashboard"
-                      onClick={() => setMenuOpen(false)}
-                      className="fx-focus flex min-h-[44px] items-center gap-2.5 rounded-[8px] px-3 py-2 text-sm font-semibold text-[var(--fx-ink)] transition-colors duration-150 hover:bg-[var(--fx-cream)]"
-                    >
-                      <LayoutDashboard className="h-4 w-4 text-[var(--fx-ink-muted)]" aria-hidden="true" />
-                      <span>Tickets dashboard</span>
-                    </Link>
-                  )}
+              {menuOpen && (
+                <div
+                  role="menu"
+                  aria-label={isGuest ? t('header.guestMenuLabel') : t('header.accountMenuLabel')}
+                  className="absolute right-0 mt-2 w-[min(21rem,calc(100vw-2rem))] rounded-[12px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-cream-card)] p-4 fx-editorial-shadow-sm"
+                >
+                  <div className="space-y-1 border-b border-[var(--fx-ink-line)] pb-3.5">
+                    <p className="text-xs font-semibold text-[var(--fx-ink-muted)]">
+                      {isGuest ? t('header.guestBrowserOnly') : t('header.signedInAccount')}
+                    </p>
+                    <p className="text-sm font-bold text-[var(--fx-ink)] break-words">
+                      {shop.ownerName}
+                    </p>
+                    <p className="text-xs text-[var(--fx-ink-muted)] break-words">
+                      {shop.shopName}
+                    </p>
+                    <p className="pt-0.5 font-mono text-xs font-semibold tabular-nums text-[var(--fx-ink)]">
+                      {shop.shopCode} · {shop.timezone}
+                    </p>
+                  </div>
 
-                  {isGuest && (
+                  <div className="mt-2.5 flex flex-col gap-1">
+                    {!isDashboard && (
+                      <Link
+                        role="menuitem"
+                        href="/dashboard"
+                        onClick={() => setMenuOpen(false)}
+                        className="fx-focus flex min-h-[44px] items-center gap-2.5 rounded-[8px] px-3 py-2 text-sm font-semibold text-[var(--fx-ink)] transition-colors duration-150 hover:bg-[var(--fx-cream)]"
+                      >
+                        <LayoutDashboard className="h-4 w-4 shrink-0 text-[var(--fx-ink-muted)]" aria-hidden="true" />
+                        <span>{t('header.ticketsDashboard')}</span>
+                      </Link>
+                    )}
+
+                    {isGuest && (
+                      <button
+                        role="menuitem"
+                        type="button"
+                        disabled={signingInWithGoogle}
+                        onClick={() => void handleSignInFromGuest()}
+                        className="fx-focus flex min-h-[44px] w-full items-center gap-2.5 rounded-[8px] bg-[var(--fx-ink)] px-3 py-2 text-left text-sm font-bold text-[var(--fx-cream)] transition-colors duration-150 hover:bg-[#2A2724] disabled:opacity-60"
+                      >
+                        {signingInWithGoogle ? (
+                          <Loader2 className="h-4 w-4 shrink-0 animate-spin text-[var(--fx-gold)]" aria-hidden="true" />
+                        ) : (
+                          <LogIn className="h-4 w-4 shrink-0 text-[var(--fx-gold)]" aria-hidden="true" />
+                        )}
+                        <span>{t('header.signInKeepTickets')}</span>
+                      </button>
+                    )}
+
+                    {!isGuest && pendingGuestImportCount > 0 && (
+                      <button
+                        role="menuitem"
+                        type="button"
+                        onClick={handleOpenImportReview}
+                        className="fx-focus flex min-h-[44px] w-full items-center gap-2.5 rounded-[8px] bg-[var(--fx-lilac)]/55 px-3 py-2 text-left text-sm font-bold text-[var(--fx-ink)] transition-colors duration-150 hover:bg-[var(--fx-lilac)]"
+                      >
+                        <CloudUpload className="h-4 w-4 shrink-0 text-[var(--fx-ink)]" aria-hidden="true" />
+                        <span>
+                          {t('header.importGuestTickets', { count: pendingGuestImportCount })}
+                        </span>
+                      </button>
+                    )}
+
                     <button
                       role="menuitem"
                       type="button"
-                      disabled={signingInWithGoogle}
-                      onClick={() => void handleSignInFromGuest()}
-                      className="fx-focus flex min-h-[44px] w-full items-center gap-2.5 rounded-[8px] bg-[var(--fx-ink)] px-3 py-2 text-left text-sm font-bold text-[var(--fx-cream)] transition-colors duration-150 hover:bg-[#2A2724] disabled:opacity-60"
+                      onClick={openEditModal}
+                      className="fx-focus flex min-h-[44px] w-full items-center gap-2.5 rounded-[8px] px-3 py-2 text-left text-sm font-semibold text-[var(--fx-ink)] transition-colors duration-150 hover:bg-[var(--fx-cream)]"
                     >
-                      {signingInWithGoogle ? (
-                        <Loader2 className="h-4 w-4 animate-spin text-[var(--fx-gold)]" aria-hidden="true" />
-                      ) : (
-                        <LogIn className="h-4 w-4 text-[var(--fx-gold)]" aria-hidden="true" />
-                      )}
-                      <span>Sign in to keep your tickets</span>
-                    </button>
-                  )}
-
-                  {!isGuest && pendingGuestImportCount > 0 && (
-                    <button
-                      role="menuitem"
-                      type="button"
-                      onClick={handleOpenImportReview}
-                      className="fx-focus flex min-h-[44px] w-full items-center gap-2.5 rounded-[8px] bg-[var(--fx-lilac)]/55 px-3 py-2 text-left text-sm font-bold text-[var(--fx-ink)] transition-colors duration-150 hover:bg-[var(--fx-lilac)]"
-                    >
-                      <CloudUpload className="h-4 w-4 text-[var(--fx-ink)]" aria-hidden="true" />
+                      <Pencil className="h-4 w-4 shrink-0 text-[var(--fx-ink-muted)]" aria-hidden="true" />
                       <span>
-                        Import local guest tickets ({pendingGuestImportCount})
+                        {isGuest ? t('header.editDemoShop') : t('header.editShopDetails')}
                       </span>
                     </button>
-                  )}
 
-                  <button
-                    role="menuitem"
-                    type="button"
-                    onClick={openEditModal}
-                    className="fx-focus flex min-h-[44px] w-full items-center gap-2.5 rounded-[8px] px-3 py-2 text-left text-sm font-semibold text-[var(--fx-ink)] transition-colors duration-150 hover:bg-[var(--fx-cream)]"
-                  >
-                    <Pencil className="h-4 w-4 text-[var(--fx-ink-muted)]" aria-hidden="true" />
-                    <span>
-                      {isGuest ? 'Edit demo shop details (local)' : 'Edit shop & owner details'}
-                    </span>
-                  </button>
+                    {/* Trusted-device offline queue opt-in (signed-in owners only, off by default) */}
+                    {signedInUid && (
+                      <div className="my-1 rounded-[8px] border border-[var(--fx-ink-line)] bg-[var(--fx-cream)]/65 p-2.5">
+                        <button
+                          role="menuitemcheckbox"
+                          aria-checked={trustedOffline}
+                          type="button"
+                          disabled={!idbSupported}
+                          onClick={() => void handleToggleTrustedOffline()}
+                          className="fx-focus flex min-h-[40px] w-full items-start justify-between gap-2.5 rounded-[6px] p-1 text-left transition-colors hover:bg-[var(--fx-cream)] disabled:opacity-55"
+                        >
+                          <span className="flex items-start gap-2 min-w-0">
+                            <HardDrive
+                              className="mt-0.5 h-4 w-4 shrink-0 text-[var(--fx-ink-muted)]"
+                              aria-hidden="true"
+                            />
+                            <span className="text-xs font-bold leading-snug text-[var(--fx-ink)]">
+                              {t('offline.trustedToggleLabel')}
+                            </span>
+                          </span>
+                          <span
+                            className={`shrink-0 rounded-[5px] border px-2 py-0.5 text-[11px] font-extrabold ${
+                              trustedOffline
+                                ? 'border-[var(--fx-ink)] bg-[#DDF4DF] text-[#173A1D]'
+                                : 'border-[var(--fx-ink)]/30 bg-white text-[var(--fx-ink-muted)]'
+                            }`}
+                          >
+                            {trustedOffline ? t('offline.trustedStateOn') : t('offline.trustedStateOff')}
+                          </span>
+                        </button>
+                        <p className="mt-1 pl-6 text-[11px] leading-snug text-[var(--fx-ink-muted)]">
+                          {!idbSupported
+                            ? t('offline.unsupportedBody')
+                            : trustedOffline
+                              ? t('offline.trustedToggleHintOn')
+                              : t('offline.trustedToggleHintOff')}
+                        </p>
+                      </div>
+                    )}
 
-                  <div className="my-1 border-t border-[var(--fx-ink-line)]" />
+                    {/* Home-screen PWA install trigger (hidden when already installed or unsupported) */}
+                    <PWAInstallButton
+                      variant="menu"
+                      onActionComplete={() => setMenuOpen(false)}
+                    />
 
-                  {isGuest ? (
-                    <button
-                      role="menuitem"
-                      type="button"
-                      onClick={handleExitGuestMode}
-                      className="fx-focus flex min-h-[44px] w-full items-center gap-2.5 rounded-[8px] px-3 py-2 text-left text-sm font-bold text-[var(--fx-ink)] transition-colors duration-150 hover:bg-[var(--fx-lilac)]/60"
-                    >
-                      <LogOut className="h-4 w-4" aria-hidden="true" />
-                      <span>Exit guest mode</span>
-                    </button>
-                  ) : (
-                    <button
-                      role="menuitem"
-                      type="button"
-                      onClick={handleSignOut}
-                      className="fx-focus flex min-h-[44px] w-full items-center gap-2.5 rounded-[8px] px-3 py-2 text-left text-sm font-bold text-[var(--fx-ink)] transition-colors duration-150 hover:bg-[var(--fx-lilac)]/60"
-                    >
-                      <LogOut className="h-4 w-4" aria-hidden="true" />
-                      <span>Sign out</span>
-                    </button>
-                  )}
+                    <div className="my-1 border-t border-[var(--fx-ink-line)]" />
+
+                    {isGuest ? (
+                      <button
+                        role="menuitem"
+                        type="button"
+                        onClick={handleExitGuestMode}
+                        className="fx-focus flex min-h-[44px] w-full items-center gap-2.5 rounded-[8px] px-3 py-2 text-left text-sm font-bold text-[var(--fx-ink)] transition-colors duration-150 hover:bg-[var(--fx-lilac)]/60"
+                      >
+                        <LogOut className="h-4 w-4 shrink-0" aria-hidden="true" />
+                        <span>{t('header.exitGuestMode')}</span>
+                      </button>
+                    ) : (
+                      <button
+                        role="menuitem"
+                        type="button"
+                        onClick={handleSignOut}
+                        className="fx-focus flex min-h-[44px] w-full items-center gap-2.5 rounded-[8px] px-3 py-2 text-left text-sm font-bold text-[var(--fx-ink)] transition-colors duration-150 hover:bg-[var(--fx-lilac)]/60"
+                      >
+                        <LogOut className="h-4 w-4 shrink-0" aria-hidden="true" />
+                        <span>{t('common.signOut')}</span>
+                      </button>
+                    )}
+                  </div>
                 </div>
-              </div>
-            )}
+              )}
+            </div>
           </div>
         </div>
       </header>
@@ -308,12 +420,12 @@ export function WorkspaceHeader() {
                 id="edit-shop-title"
                 className="text-lg font-extrabold text-[var(--fx-ink)]"
               >
-                {isGuest ? 'Guest demo shop profile' : 'Shop profile'}
+                {isGuest ? t('header.guestProfileTitle') : t('header.shopProfileTitle')}
               </h2>
               <button
                 type="button"
                 onClick={() => setEditOpen(false)}
-                aria-label="Close"
+                aria-label={t('common.close')}
                 className="fx-focus inline-flex h-11 w-11 items-center justify-center rounded-[8px] hover:bg-[var(--fx-cream)]"
               >
                 <X className="h-4 w-4" aria-hidden="true" />
@@ -323,7 +435,7 @@ export function WorkspaceHeader() {
             <form onSubmit={handleSaveShop} className="mt-4 space-y-4">
               <div>
                 <p className="text-xs font-semibold text-[var(--fx-ink-muted)]">
-                  Shop ID
+                  {t('header.shopId')}
                 </p>
                 <p className="mt-1 font-mono text-sm font-bold tabular-nums text-[var(--fx-ink)]">
                   {shop.shopCode}
@@ -335,7 +447,7 @@ export function WorkspaceHeader() {
                   htmlFor="edit-shop-name"
                   className="block text-xs font-semibold text-[var(--fx-ink-muted)]"
                 >
-                  Shop name
+                  {t('header.shopName')}
                 </label>
                 <input
                   id="edit-shop-name"
@@ -353,7 +465,7 @@ export function WorkspaceHeader() {
                   htmlFor="edit-owner-name"
                   className="block text-xs font-semibold text-[var(--fx-ink-muted)]"
                 >
-                  Owner name
+                  {t('header.ownerName')}
                 </label>
                 <input
                   id="edit-owner-name"
@@ -378,14 +490,14 @@ export function WorkspaceHeader() {
                   onClick={() => setEditOpen(false)}
                   className="fx-focus min-h-[44px] rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-transparent px-4 py-2 text-sm font-semibold text-[var(--fx-ink)]"
                 >
-                  Cancel
+                  {t('common.cancel')}
                 </button>
                 <button
                   type="submit"
                   disabled={saving}
                   className="fx-focus min-h-[44px] rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-ink)] px-4 py-2 text-sm font-semibold text-[var(--fx-cream)] disabled:opacity-60"
                 >
-                  {saving ? 'Saving...' : 'Save changes'}
+                  {saving ? t('common.saving') : t('common.saveChanges')}
                 </button>
               </div>
             </form>
@@ -395,3 +507,4 @@ export function WorkspaceHeader() {
     </>
   );
 }
+

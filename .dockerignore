@@ -1,0 +1,17 @@
+node_modules
+.next
+.git
+.gitignore
+.aistudio
+.env
+.env.local
+.env.*.local
+!.env.example
+*.log
+*.tsbuildinfo
+*.test.ts
+test
+coverage
+Dockerfile
+.dockerignore
+README.md

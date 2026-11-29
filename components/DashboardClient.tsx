@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { MotionConfig, motion } from 'motion/react';
 import {
   AlertTriangle,
@@ -8,11 +8,13 @@ import {
   RotateCcw,
   Scissors,
   Trash2,
+  WifiOff,
   X,
 } from 'lucide-react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { useAuth } from '@/components/AuthProvider';
+import { useLocale } from '@/components/LocaleProvider';
 import {
   BenchTape,
   CountUp,
@@ -40,8 +42,27 @@ import {
   type DashboardQueueFilter,
 } from '@/lib/dashboard-helpers';
 import {
-  formatPickupDeadlineDisplay,
-  formatShopTimestamp,
+  formatDashboardFilterLabel,
+  formatLocaleDateTime,
+  formatLocaleNumber,
+  formatLocalePickupDeadline,
+  formatLocaleTime,
+  formatTicketStatusLabel,
+  getPluralCategory,
+} from '@/lib/i18n/locales';
+import { useOnlineStatus } from '@/lib/use-online-status';
+import {
+  buildMinimalOfflineSnapshot,
+  getActiveSessionEpoch,
+  isIndexedDBSupported,
+  isTrustedOfflineEnabledForUid,
+  loadOfflineQueueSnapshot,
+  saveOfflineQueueSnapshot,
+  setActiveOfflineSession,
+  subscribeOfflineSessionWipe,
+  type OfflineQueueSnapshot,
+} from '@/lib/offline-queue-db';
+import {
   type ShopProfile,
   type TicketRecord,
   type TicketStatus,
@@ -49,14 +70,14 @@ import {
 
 const stitchArt = '/assets/steps/stitch.png';
 
-const STATUS_SELECT_OPTIONS: Array<{ value: DashboardQueueFilter; label: string }> = [
-  { value: 'All', label: 'All statuses' },
-  { value: 'Awaiting confirmation', label: 'Needs review (Awaiting confirmation)' },
-  { value: 'Due today', label: 'Due today' },
-  { value: 'Ready for work', label: 'Ready for work' },
-  { value: 'Draft', label: 'Draft' },
-  { value: 'Completed', label: 'Completed' },
-  { value: 'Cancelled', label: 'Cancelled' },
+const STATUS_FILTER_VALUES: DashboardQueueFilter[] = [
+  'All',
+  'Awaiting confirmation',
+  'Due today',
+  'Ready for work',
+  'Draft',
+  'Completed',
+  'Cancelled',
 ];
 
 const EASE_SETTLE = [0.16, 1, 0.3, 1] as const;
@@ -85,6 +106,13 @@ export interface DashboardViewProps {
   now?: Date;
   /** When provided, each ticket shows a Delete button (after a confirm prompt). */
   onDeleteTicket?: (ticket: TicketRecord) => void;
+  isOnline?: boolean;
+  isCloudMode?: boolean;
+  trustedOffline?: boolean;
+  indexedDbSupported?: boolean;
+  offlineSnapshot?: OfflineQueueSnapshot | null;
+  deleteError?: string | null;
+  onDismissDeleteError?: () => void;
 }
 
 export function DashboardView({
@@ -95,11 +123,20 @@ export function DashboardView({
   onRetryLoad,
   now,
   onDeleteTicket,
+  isOnline = true,
+  isCloudMode = false,
+  trustedOffline = false,
+  indexedDbSupported = true,
+  offlineSnapshot = null,
+  deleteError = null,
+  onDismissDeleteError,
 }: DashboardViewProps) {
   const router = useRouter();
+  const { locale, t } = useLocale();
 
   const [searchQuery, setSearchQuery] = useState('');
   const [queueFilter, setQueueFilter] = useState<DashboardQueueFilter>('All');
+  const [pendingDeleteTicket, setPendingDeleteTicket] = useState<TicketRecord | null>(null);
 
   // Track real live ticket status/revision changes to apply subtle 160ms highlight motion
   const previousVersionsRef = useRef<Map<string, string>>(new Map());
@@ -184,8 +221,8 @@ export function DashboardView({
   }> = [
     {
       key: 'Awaiting confirmation',
-      label: 'Needs review',
-      detail: 'Awaiting confirmation',
+      label: t('dashboard.cardNeedsReview'),
+      detail: t('dashboard.cardNeedsReviewDetail'),
       count: summary.needsReview,
       activeClass: 'border-[var(--fx-ink)] bg-[var(--fx-lilac)] text-[var(--fx-lilac-ink)] fx-editorial-shadow-xs',
       idleAccentClass:
@@ -195,8 +232,8 @@ export function DashboardView({
     },
     {
       key: 'Due today',
-      label: 'Due today',
-      detail: 'Unfinished · shop local date',
+      label: t('dashboard.cardDueToday'),
+      detail: t('dashboard.cardDueTodayDetail'),
       count: summary.dueToday,
       activeClass: 'border-[var(--fx-ink)] bg-[var(--fx-gold)]/45 text-[var(--fx-ink)] fx-editorial-shadow-xs',
       idleAccentClass:
@@ -206,8 +243,8 @@ export function DashboardView({
     },
     {
       key: 'Ready for work',
-      label: 'Ready for work',
-      detail: 'Confirmed for cutting',
+      label: t('dashboard.cardReady'),
+      detail: t('dashboard.cardReadyDetail'),
       count: summary.readyForWork,
       activeClass: 'border-[var(--fx-ink)] bg-[var(--fx-ink)] text-[var(--fx-cream)] fx-editorial-shadow-xs',
       idleAccentClass:
@@ -215,8 +252,8 @@ export function DashboardView({
     },
     {
       key: 'Completed',
-      label: 'Completed',
-      detail: 'Finished orders',
+      label: t('dashboard.cardCompleted'),
+      detail: t('dashboard.cardCompletedDetail'),
       count: summary.completed,
       activeClass: 'border-[var(--fx-ink)] bg-[#ECE8DD] text-[var(--fx-ink)] fx-editorial-shadow-xs',
       idleAccentClass:
@@ -225,11 +262,45 @@ export function DashboardView({
   ];
 
   const askDelete = (ticket: TicketRecord) => {
-    if (!onDeleteTicket) return;
-    if (window.confirm(`Delete ticket ${ticket.ticketNumber}? This can't be undone.`)) {
-      onDeleteTicket(ticket);
-    }
+    if (!onDeleteTicket || (!isOnline && isCloudMode)) return;
+    setPendingDeleteTicket(ticket);
   };
+
+  const confirmDelete = () => {
+    if (!pendingDeleteTicket || !onDeleteTicket) return;
+    const target = pendingDeleteTicket;
+    setPendingDeleteTicket(null);
+    onDeleteTicket(target);
+  };
+
+  const formatRevisionText = (ticket: TicketRecord): string => {
+    const rev = formatLocaleNumber(ticket.latestRevisionNumber, locale);
+    if (ticket.status === 'Cancelled') {
+      return t('dashboard.revCancelled', { rev });
+    }
+    if (ticket.latestRevisionNumber > 1 && ticket.status === 'Awaiting confirmation') {
+      return t('dashboard.revChanged', { rev });
+    }
+    return t('dashboard.revSimple', { rev });
+  };
+
+  const formatActionLabel = (ticket: TicketRecord, isChanged: boolean): string => {
+    if (isChanged) return t('dashboard.actionReviewChange');
+    if (ticket.status === 'Awaiting confirmation') return t('dashboard.actionReviewConfirm');
+    return t('dashboard.actionOpenTicket');
+  };
+
+  const formatUrgencyBadge = (deadline: ReturnType<typeof getTicketDeadlineMeta>): string | null => {
+    if (deadline.isDueToday) return t('dashboard.dueTodayBadge');
+    if (deadline.isOverdue) return t('dashboard.pastDueBadge');
+    return null;
+  };
+
+  const isOfflineReadOnly = isCloudMode && !isOnline;
+  const showOfflineSnapshotFallback =
+    isOfflineReadOnly && !hasTickets && Boolean(offlineSnapshot && offlineSnapshot.tickets.length > 0);
+  const showOfflineUnavailable =
+    isOfflineReadOnly && !hasTickets && (!offlineSnapshot || offlineSnapshot.tickets.length === 0);
 
   const garmentChips = Array.from(
     new Set(
@@ -256,52 +327,129 @@ export function DashboardView({
 
   return (
     <MotionConfig reducedMotion="user">
-      <div className="mx-auto max-w-[1440px] px-4 py-7 pb-14 sm:px-8 sm:py-10 lg:px-12">
+      <div className="mx-auto max-w-[1440px] px-4 py-7 pb-20 sm:px-8 sm:py-10 lg:px-12">
+        {/* Inline Offline Banner (read-only notice when offline in signed-in cloud mode) */}
+        {isOfflineReadOnly && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-[10px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-gold)]/35 px-4 py-3 text-sm text-[var(--fx-ink)]"
+          >
+            <div className="flex items-start gap-2.5 min-w-0">
+              <WifiOff className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+              <div className="min-w-0">
+                <p className="font-extrabold">
+                  {offlineSnapshot?.syncedAt
+                    ? t('offline.bannerSyncedAt', {
+                        time: formatLocaleTime(offlineSnapshot.syncedAt, locale, shop.timezone),
+                      })
+                    : t('offline.bannerTitle')}
+                </p>
+                <p className="text-xs leading-relaxed text-[var(--fx-ink-muted)]">
+                  {t('offline.bannerReadOnly')}
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={onRetryLoad}
+              className="fx-focus inline-flex min-h-[38px] shrink-0 items-center gap-1.5 rounded-[7px] border border-[var(--fx-ink)] bg-[var(--fx-cream-card)] px-3 py-1.5 text-xs font-bold text-[var(--fx-ink)] hover:bg-white"
+            >
+              <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>{t('offline.reconnecting')}</span>
+            </button>
+          </div>
+        )}
+
+        {deleteError && (
+          <div
+            role="alert"
+            className="mb-5 flex items-center justify-between gap-3 rounded-[10px] border-[1.5px] border-red-800 bg-red-50 px-4 py-3 text-sm font-semibold text-red-900"
+          >
+            <span>{deleteError}</span>
+            {onDismissDeleteError && (
+              <button
+                type="button"
+                onClick={onDismissDeleteError}
+                className="fx-focus rounded-[6px] px-2.5 py-1 text-xs font-bold hover:bg-red-100"
+              >
+                {t('common.dismiss')}
+              </button>
+            )}
+          </div>
+        )}
+
         {/* Page heading row — single New ticket CTA appears here ONLY when tickets exist */}
         <div className="flex flex-col gap-4 border-b border-[var(--fx-ink-line)] pb-6 sm:flex-row sm:items-end sm:justify-between">
           <div className="min-w-0 space-y-1">
             <h1 className="text-[28px] sm:text-[34px] font-extrabold tracking-[-0.03em] leading-[1.08] text-[var(--fx-ink)] text-balance">
-              Alteration queue
+              {t('dashboard.title')}
             </h1>
             <p className="text-sm sm:text-[15px] leading-relaxed text-[var(--fx-ink-muted)]">
               {loading
-                ? 'Loading live counter queue…'
-                : error
-                  ? 'Queue temporarily unavailable.'
+                ? t('dashboard.loadingSubtitle')
+                : error && !isOfflineReadOnly
+                  ? t('dashboard.errorSubtitle')
                   : !hasTickets
-                    ? 'Ready for your first customer instruction.'
+                    ? t('dashboard.emptySubtitle')
                     : summary.needsReview > 0
-                      ? `${summary.needsReview} ${summary.needsReview === 1 ? 'ticket needs' : 'tickets need'} review before cutting · ${summary.total} total`
-                      : `${summary.total} ${summary.total === 1 ? 'ticket' : 'tickets'} in your shop queue`}
+                      ? t(
+                          getPluralCategory(summary.needsReview, locale) === 'one'
+                            ? 'dashboard.summaryNeedsReviewOne'
+                            : 'dashboard.summaryNeedsReviewOther',
+                          {
+                            reviewCount: formatLocaleNumber(summary.needsReview, locale),
+                            totalCount: formatLocaleNumber(summary.total, locale),
+                          }
+                        )
+                      : t(
+                          getPluralCategory(summary.total, locale) === 'one'
+                            ? 'dashboard.summaryTotalOne'
+                            : 'dashboard.summaryTotalOther',
+                          {
+                            totalCount: formatLocaleNumber(summary.total, locale),
+                          }
+                        )}
             </p>
             {!loading && !error && latestChange && (
               <VoiceNoteBubble
                 label={latestChange.ticketNumber}
                 text={latestChange.latestFields.method || latestChange.latestInstructionSummary}
-                time={formatShopTimestamp(latestChange.instructionAt, shop.timezone)}
+                time={formatLocaleDateTime(latestChange.instructionAt, locale, shop.timezone)}
               />
             )}
           </div>
 
           {!loading && !error && hasTickets && (
-            <Link
-              href="/tickets/new"
-              className="fx-focus inline-flex min-h-[44px] w-full sm:w-auto items-center justify-center gap-2 rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-ink)] px-5 py-2.5 text-sm sm:text-[15px] font-bold text-[var(--fx-cream)] whitespace-nowrap shrink-0 transition-all duration-150 hover:-translate-y-0.5 hover:bg-[#2A2724] hover:shadow-[3px_3px_0_0_var(--fx-gold)] active:translate-y-0"
-            >
-              <TailorShears className="h-4 w-10 text-[var(--fx-gold)]" />
-              <span>New ticket</span>
-            </Link>
+            isOfflineReadOnly ? (
+              <span
+                title={t('offline.onlineOnlyAction')}
+                aria-disabled="true"
+                className="inline-flex min-h-[44px] w-full sm:w-auto items-center justify-center gap-2 rounded-[8px] border-[1.5px] border-[var(--fx-ink)]/35 bg-[var(--fx-cream-card)] px-5 py-2.5 text-sm font-bold text-[var(--fx-ink-muted)] whitespace-nowrap shrink-0 cursor-not-allowed opacity-70"
+              >
+                <WifiOff className="h-4 w-4" aria-hidden="true" />
+                <span>{t('dashboard.newTicket')}</span>
+              </span>
+            ) : (
+              <Link
+                href="/tickets/new"
+                className="fx-focus inline-flex min-h-[44px] w-full sm:w-auto items-center justify-center gap-2 rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-ink)] px-5 py-2.5 text-sm sm:text-[15px] font-bold text-[var(--fx-cream)] whitespace-nowrap shrink-0 transition-all duration-150 hover:-translate-y-0.5 hover:bg-[#2A2724] hover:shadow-[3px_3px_0_0_var(--fx-gold)] active:translate-y-0"
+              >
+                <TailorShears className="h-4 w-10 text-[var(--fx-gold)]" />
+                <span>{t('dashboard.newTicket')}</span>
+              </Link>
+            )
           )}
         </div>
 
         {/* Loading state */}
-        {loading && (
+        {loading && !showOfflineSnapshotFallback && !showOfflineUnavailable && (
           <div
             role="status"
             aria-live="polite"
             className="mt-7 space-y-4"
           >
-            <p className="sr-only">Loading tickets for {shop.shopName}</p>
+            <p className="sr-only">{t('dashboard.loadingTicketsSr', { shopName: shop.shopName })}</p>
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
               {[0, 1, 2].map((i) => (
                 <div
@@ -327,8 +475,83 @@ export function DashboardView({
           </div>
         )}
 
+        {/* Offline minimal read-only snapshot fallback (trusted-device opt-in only) */}
+        {showOfflineSnapshotFallback && offlineSnapshot && (
+          <section aria-label={t('offline.shellHeading')} className="mt-7 space-y-3">
+            <div className="rounded-[12px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-cream-card)] overflow-hidden fx-editorial-shadow-sm">
+              <ul className="divide-y divide-[var(--fx-ink-line)]">
+                {offlineSnapshot.tickets.map((item) => (
+                  <li
+                    key={item.ticketId}
+                    className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5 sm:px-5"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-mono text-sm font-extrabold tabular-nums text-[var(--fx-ink)]">
+                          {item.ticketNumber}
+                        </span>
+                        <span
+                          className={`inline-block rounded-[6px] border px-2 py-0.5 text-[11px] font-bold ${statusSurfaceClass(
+                            item.status
+                          )}`}
+                        >
+                          {formatTicketStatusLabel(item.status, locale)}
+                        </span>
+                      </div>
+                      <p className="mt-1 text-sm font-bold text-[var(--fx-ink)] break-words">
+                        {item.garment || t('common.garmentPending')}
+                      </p>
+                    </div>
+                    <div className="text-right text-xs tabular-nums">
+                      <p className="text-[11px] font-medium text-[var(--fx-ink-muted)]">
+                        {t('dashboard.pickupDue')}
+                      </p>
+                      <p className="font-semibold text-[var(--fx-ink)]">
+                        {formatLocalePickupDeadline(
+                          item.pickupDeadline,
+                          locale,
+                          offlineSnapshot.timezone,
+                          t('common.notSet')
+                        )}
+                      </p>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          </section>
+        )}
+
+        {/* Offline with no saved snapshot or opt-in disabled */}
+        {showOfflineUnavailable && (
+          <section
+            aria-label={t('offline.emptyTitle')}
+            className="mt-8 rounded-[14px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-cream-card)] px-6 py-10 sm:px-10 text-center fx-editorial-shadow-sm"
+          >
+            <WifiOff className="mx-auto h-8 w-8 text-[var(--fx-ink-muted)]" aria-hidden="true" />
+            <h2 className="mt-3 text-lg sm:text-xl font-extrabold text-[var(--fx-ink)]">
+              {!indexedDbSupported ? t('offline.unsupportedTitle') : t('offline.emptyTitle')}
+            </h2>
+            <p className="mx-auto mt-2 max-w-lg text-sm leading-relaxed text-[var(--fx-ink-muted)]">
+              {!indexedDbSupported
+                ? t('offline.unsupportedBody')
+                : !trustedOffline
+                  ? t('offline.emptyNoOptIn')
+                  : t('offline.emptyNoSnapshot')}
+            </p>
+            <button
+              type="button"
+              onClick={onRetryLoad}
+              className="fx-focus mt-5 inline-flex min-h-[44px] items-center gap-2 rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-ink)] px-5 py-2.5 text-sm font-bold text-[var(--fx-cream)]"
+            >
+              <RotateCcw className="h-4 w-4 text-[var(--fx-gold)]" aria-hidden="true" />
+              <span>{t('offline.reconnecting')}</span>
+            </button>
+          </section>
+        )}
+
         {/* Load failure state — visibly distinct from an empty shop */}
-        {!loading && error && (
+        {!loading && error && !isOfflineReadOnly && (
           <div
             role="alert"
             className="mt-8 rounded-[12px] border-[1.5px] border-red-800/60 bg-[#FFF5F4] p-6 sm:p-8"
@@ -341,14 +564,14 @@ export function DashboardView({
                 />
                 <div className="space-y-1.5">
                   <h2 className="text-lg font-extrabold text-[var(--fx-ink)]">
-                    Could not load your tickets
+                    {t('dashboard.loadErrorTitle')}
                   </h2>
                   <p className="max-w-xl text-sm leading-relaxed text-[var(--fx-ink-muted)]">
                     {error.message}
                   </p>
                   {error.code && (
                     <p className="font-mono text-xs font-medium text-red-900/80">
-                      Diagnostic code: {error.code}
+                      {error.code}
                     </p>
                   )}
                 </div>
@@ -360,27 +583,27 @@ export function DashboardView({
                 className="fx-focus inline-flex min-h-[44px] w-full sm:w-auto shrink-0 items-center justify-center gap-2 rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-ink)] px-5 py-2.5 text-sm font-bold text-[var(--fx-cream)] whitespace-nowrap transition-colors duration-150 hover:bg-[#2A2724]"
               >
                 <RotateCcw className="h-4 w-4 text-[var(--fx-gold)]" aria-hidden="true" />
-                <span>Retry loading tickets</span>
+                <span>{t('dashboard.retryLoad')}</span>
               </button>
             </div>
           </div>
         )}
 
         {/* Genuinely empty first-use shop state — single New ticket CTA inside empty card */}
-        {!loading && !error && !hasTickets && (
+        {!loading && !error && !hasTickets && !isOfflineReadOnly && (
           <motion.section
             initial={{ opacity: 0, y: 6 }}
             animate={{ opacity: 1, y: 0 }}
             transition={{ duration: 0.18, ease: EASE_SETTLE }}
-            aria-label="Empty ticket queue"
+            aria-label={t('dashboard.emptyTitle')}
             className="mt-8 rounded-[14px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-cream-card)] px-6 py-12 sm:px-10 sm:py-14 text-center fx-editorial-shadow-sm"
           >
             <img src={stitchArt} alt="" aria-hidden="true" width={220} height={220} className="mx-auto h-44 w-auto object-contain sm:h-52" />
             <h2 className="mt-4 text-xl sm:text-2xl font-extrabold tracking-[-0.02em] text-[var(--fx-ink)]">
-              Bench is clear — no orders waiting
+              {t('dashboard.emptyTitle')}
             </h2>
             <p className="mx-auto mt-2 max-w-md text-sm sm:text-[15px] leading-relaxed text-[var(--fx-ink-muted)]">
-              Create your first ticket to save a customer&apos;s alteration instructions.
+              {t('dashboard.emptyBody')}
             </p>
             <div className="mt-6">
               <Link
@@ -388,7 +611,7 @@ export function DashboardView({
                 className="fx-focus inline-flex min-h-[44px] items-center justify-center gap-2 rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-ink)] px-6 py-3 text-[15px] font-bold text-[var(--fx-cream)] whitespace-nowrap transition-all duration-150 hover:-translate-y-0.5 hover:bg-[#2A2724] hover:shadow-[3px_3px_0_0_var(--fx-gold)] active:translate-y-0"
               >
                 <TailorShears className="h-4 w-10 text-[var(--fx-gold)]" />
-                <span>New ticket</span>
+                <span>{t('dashboard.newTicket')}</span>
               </Link>
             </div>
           </motion.section>
@@ -437,7 +660,7 @@ export function DashboardView({
                             : 'text-[var(--fx-ink-muted)]'
                         }`}
                       >
-                        {active ? 'Active filter' : 'Filter'}
+                        {active ? t('dashboard.activeFilter') : t('dashboard.filter')}
                       </span>
                     </div>
 
@@ -475,15 +698,15 @@ export function DashboardView({
                   type="search"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Search ticket #, garment, customer, or instruction"
-                  aria-label="Search tickets"
+                  placeholder={t('dashboard.searchPlaceholder')}
+                  aria-label={t('dashboard.searchAria')}
                   className="fx-focus min-h-[44px] w-full rounded-[8px] border border-[var(--fx-ink)]/35 bg-[var(--fx-cream-card)] py-2.5 pl-10 pr-4 text-sm font-medium text-[var(--fx-ink)] placeholder:text-[var(--fx-ink-muted)]/75 transition-colors duration-150 focus:border-[var(--fx-ink)]"
                 />
               </div>
 
               <div className="flex flex-wrap items-center gap-2.5">
                 <label htmlFor="dashboard-status-filter" className="sr-only">
-                  Filter queue by status
+                  {t('dashboard.filterByStatusSr')}
                 </label>
                 <select
                   id="dashboard-status-filter"
@@ -491,9 +714,9 @@ export function DashboardView({
                   onChange={(e) => setQueueFilter(e.target.value as DashboardQueueFilter)}
                   className="fx-focus min-h-[44px] flex-1 sm:flex-none rounded-[8px] border border-[var(--fx-ink)]/35 bg-[var(--fx-cream-card)] px-3.5 py-2 text-sm font-semibold text-[var(--fx-ink)] transition-colors duration-150 focus:border-[var(--fx-ink)]"
                 >
-                  {STATUS_SELECT_OPTIONS.map((opt) => (
-                    <option key={opt.value} value={opt.value}>
-                      {opt.label}
+                  {STATUS_FILTER_VALUES.map((val) => (
+                    <option key={val} value={val}>
+                      {formatDashboardFilterLabel(val, locale)}
                     </option>
                   ))}
                 </select>
@@ -505,7 +728,7 @@ export function DashboardView({
                     className="fx-focus inline-flex min-h-[44px] items-center gap-1.5 rounded-[8px] border border-[var(--fx-ink)]/35 bg-[var(--fx-cream-card)] px-3.5 py-2 text-sm font-semibold text-[var(--fx-ink)] whitespace-nowrap transition-colors duration-150 hover:border-[var(--fx-ink)] hover:bg-[var(--fx-lilac)]/35"
                   >
                     <X className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>Clear filters</span>
+                    <span>{t('dashboard.clearFilters')}</span>
                   </button>
                 )}
               </div>
@@ -538,9 +761,16 @@ export function DashboardView({
             {hasActiveFilters && (
               <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs font-medium text-[var(--fx-ink-muted)]">
                 <p className="tabular-nums">
-                  Showing {filteredTickets.length} of {tickets.length} tickets
-                  {queueFilter !== 'All' ? ` · Filter: ${queueFilter === 'Awaiting confirmation' ? 'Needs review (Awaiting confirmation)' : queueFilter}` : ''}
-                  {searchQuery.trim() ? ` · Search: “${searchQuery.trim()}”` : ''}
+                  {t('dashboard.showingCount', {
+                    shown: formatLocaleNumber(filteredTickets.length, locale),
+                    total: formatLocaleNumber(tickets.length, locale),
+                  })}
+                  {queueFilter !== 'All'
+                    ? ` · ${t('dashboard.filterTag', { label: formatDashboardFilterLabel(queueFilter, locale) })}`
+                    : ''}
+                  {searchQuery.trim()
+                    ? ` · ${t('dashboard.searchTag', { query: searchQuery.trim() })}`
+                    : ''}
                 </p>
               </div>
             )}
@@ -557,10 +787,10 @@ export function DashboardView({
                 <div className="rounded-[12px] border border-[var(--fx-ink-line)] bg-[var(--fx-cream-card)] px-6 py-10 text-center">
                   <img src={stitchArt} alt="" aria-hidden="true" width={160} height={160} className="mx-auto mb-3 h-32 w-auto object-contain opacity-90" />
                   <h2 className="text-base font-extrabold text-[var(--fx-ink)]">
-                    No matching tickets
+                    {t('dashboard.noMatchesTitle')}
                   </h2>
                   <p className="mx-auto mt-1.5 max-w-md text-sm text-[var(--fx-ink-muted)]">
-                    No tickets match the current search or status filter. Clear filters to return to the full shop queue.
+                    {t('dashboard.noMatchesBody')}
                   </p>
                   <button
                     type="button"
@@ -568,7 +798,7 @@ export function DashboardView({
                     className="fx-focus mt-5 inline-flex min-h-[44px] items-center gap-2 rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-cream)] px-5 py-2.5 text-sm font-bold text-[var(--fx-ink)] whitespace-nowrap transition-colors duration-150 hover:bg-[var(--fx-lilac)]/45"
                   >
                     <X className="h-4 w-4" aria-hidden="true" />
-                    <span>Clear filters</span>
+                    <span>{t('dashboard.clearFilters')}</span>
                   </button>
                 </div>
               ) : (
@@ -579,20 +809,21 @@ export function DashboardView({
                     <table className="w-full table-fixed border-collapse text-left">
                       <thead>
                         <tr className="border-b border-[var(--fx-ink)]/25 bg-[var(--fx-cream)] text-xs font-bold text-[var(--fx-ink-muted)]">
-                          <th className="py-3.5 pl-5 pr-3 w-[11%]">Ticket</th>
-                          <th className="py-3.5 px-3 w-[14%]">Garment</th>
-                          <th className="py-3.5 px-3 w-[24%]">Latest instruction</th>
-                          <th className="py-3.5 px-3 w-[15%]">Schedule</th>
-                          <th className="py-3.5 px-3 w-[14%]">Status</th>
-                          <th className="py-3.5 pl-3 pr-5 text-right w-[22%]">Next action</th>
+                          <th className="py-3.5 pl-5 pr-3 w-[11%]">{t('dashboard.colTicket')}</th>
+                          <th className="py-3.5 px-3 w-[14%]">{t('dashboard.colGarment')}</th>
+                          <th className="py-3.5 px-3 w-[24%]">{t('dashboard.colInstruction')}</th>
+                          <th className="py-3.5 px-3 w-[15%]">{t('dashboard.colSchedule')}</th>
+                          <th className="py-3.5 px-3 w-[14%]">{t('dashboard.colStatus')}</th>
+                          <th className="py-3.5 pl-3 pr-5 text-right w-[22%]">{t('dashboard.colNextAction')}</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-[var(--fx-ink-line)] text-sm">
                         {filteredTickets.map((ticket) => {
                           const referenceLabel =
-                            ticket.customerReference || ticket.customerName || 'Walk-in';
+                            ticket.customerReference || ticket.customerName || t('common.walkIn');
                           const deadline = getTicketDeadlineMeta(ticket, shop.timezone, effectiveNow);
                           const action = getTicketActionMeta(ticket);
+                          const urgencyText = formatUrgencyBadge(deadline);
                           const justUpdated = recentlyUpdatedIds.has(ticket.ticketId);
 
                           return (
@@ -626,14 +857,14 @@ export function DashboardView({
                                       : 'font-medium text-[var(--fx-ink-muted)]'
                                   }`}
                                 >
-                                  {action.revisionLabel}
+                                  {formatRevisionText(ticket)}
                                 </p>
                               </td>
 
                               {/* Garment + reference */}
                               <td className="py-4 px-3 align-top">
                                 <p className="font-bold text-[var(--fx-ink)] break-words">
-                                  {ticket.garment || 'Garment pending'}
+                                  {ticket.garment || t('common.garmentPending')}
                                 </p>
                                 <p className="mt-0.5 text-xs text-[var(--fx-ink-muted)] break-words">
                                   {referenceLabel}
@@ -648,7 +879,7 @@ export function DashboardView({
                                 {action.isChangedAwaitingReview && (
                                   <div className="mt-1.5 flex flex-wrap items-center gap-2">
                                     <p className="text-xs font-bold text-[var(--fx-lilac-ink)]">
-                                      Updated instruction — review before cutting
+                                      {t('dashboard.updatedReviewWarning')}
                                     </p>
                                     <HoldStamp />
                                   </div>
@@ -660,16 +891,16 @@ export function DashboardView({
                                 <div className="space-y-1.5">
                                   <div>
                                     <span className="block text-[11px] font-medium text-[var(--fx-ink-muted)]">
-                                      Instruction received
+                                      {t('dashboard.instructionReceived')}
                                     </span>
                                     <span className="font-semibold text-[var(--fx-ink)]">
-                                      {formatShopTimestamp(ticket.instructionAt, shop.timezone)}
+                                      {formatLocaleDateTime(ticket.instructionAt, locale, shop.timezone)}
                                     </span>
                                   </div>
 
                                   <div>
                                     <span className="block text-[11px] font-medium text-[var(--fx-ink-muted)]">
-                                      Pickup due
+                                      {t('dashboard.pickupDue')}
                                     </span>
                                     {deadline.hasPickup ? (
                                       <span
@@ -681,11 +912,16 @@ export function DashboardView({
                                               : 'text-[var(--fx-ink)]'
                                         }`}
                                       >
-                                        {deadline.urgencyLabel ? `${deadline.urgencyLabel} · ` : ''}
-                                        {formatPickupDeadlineDisplay(ticket.pickupDeadline, shop.timezone)}
+                                        {urgencyText ? `${urgencyText} · ` : ''}
+                                        {formatLocalePickupDeadline(
+                                          ticket.pickupDeadline,
+                                          locale,
+                                          shop.timezone,
+                                          t('common.notSet')
+                                        )}
                                       </span>
                                     ) : (
-                                      <span className="text-[var(--fx-ink-muted)]">Not set</span>
+                                      <span className="text-[var(--fx-ink-muted)]">{t('common.notSet')}</span>
                                     )}
                                   </div>
                                 </div>
@@ -698,18 +934,22 @@ export function DashboardView({
                                     ticket.status
                                   )}`}
                                 >
-                                  {ticket.status}
+                                  {formatTicketStatusLabel(ticket.status, locale)}
                                 </span>
                               </td>
 
                               {/* Next Action */}
                               <td className="py-4 pl-3 pr-5 align-top text-right">
                                 <div className="flex items-center justify-end gap-1.5">
-                                  {onDeleteTicket && (
+                                  {onDeleteTicket && !isOfflineReadOnly && (
                                     <button
                                       type="button"
-                                      aria-label={`Delete ticket ${ticket.ticketNumber}`}
-                                      title={`Delete ticket ${ticket.ticketNumber}`}
+                                      aria-label={t('dashboard.deleteTicketAria', {
+                                        ticketNumber: ticket.ticketNumber,
+                                      })}
+                                      title={t('dashboard.deleteTicketAria', {
+                                        ticketNumber: ticket.ticketNumber,
+                                      })}
                                       onClick={(e) => {
                                         e.stopPropagation();
                                         askDelete(ticket);
@@ -720,19 +960,19 @@ export function DashboardView({
                                     </button>
                                   )}
                                   <Link
-                                  href={`/tickets/${ticket.ticketId}`}
-                                  onClick={(e) => e.stopPropagation()}
-                                  className={`fx-focus inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-[7px] px-3 py-1.5 text-xs font-bold whitespace-nowrap transition-colors duration-150 ${
-                                    action.isChangedAwaitingReview
-                                      ? 'border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-lilac)] text-[var(--fx-lilac-ink)] hover:bg-[var(--fx-ink)] hover:text-[var(--fx-cream)]'
-                                      : ticket.status === 'Awaiting confirmation'
-                                        ? 'border border-[var(--fx-ink)]/40 bg-[var(--fx-cream)] text-[var(--fx-ink)] hover:border-[var(--fx-ink)] hover:bg-[var(--fx-lilac)]/50'
-                                        : 'text-[var(--fx-ink)] underline underline-offset-4 hover:opacity-75'
-                                  }`}
-                                >
-                                  <span>{action.label}</span>
-                                  <ArrowRight className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                                </Link>
+                                    href={`/tickets/${ticket.ticketId}`}
+                                    onClick={(e) => e.stopPropagation()}
+                                    className={`fx-focus inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-[7px] px-3 py-1.5 text-xs font-bold whitespace-nowrap transition-colors duration-150 ${
+                                      action.isChangedAwaitingReview
+                                        ? 'border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-lilac)] text-[var(--fx-lilac-ink)] hover:bg-[var(--fx-ink)] hover:text-[var(--fx-cream)]'
+                                        : ticket.status === 'Awaiting confirmation'
+                                          ? 'border border-[var(--fx-ink)]/40 bg-[var(--fx-cream)] text-[var(--fx-ink)] hover:border-[var(--fx-ink)] hover:bg-[var(--fx-lilac)]/50'
+                                          : 'text-[var(--fx-ink)] underline underline-offset-4 hover:opacity-75'
+                                    }`}
+                                  >
+                                    <span>{formatActionLabel(ticket, action.isChangedAwaitingReview)}</span>
+                                    <ArrowRight className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                                  </Link>
                                 </div>
                               </td>
                             </motion.tr>
@@ -746,9 +986,10 @@ export function DashboardView({
                   <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2 lg:hidden">
                     {filteredTickets.map((ticket) => {
                       const referenceLabel =
-                        ticket.customerReference || ticket.customerName || 'Walk-in';
+                        ticket.customerReference || ticket.customerName || t('common.walkIn');
                       const deadline = getTicketDeadlineMeta(ticket, shop.timezone, effectiveNow);
                       const action = getTicketActionMeta(ticket);
+                      const urgencyText = formatUrgencyBadge(deadline);
                       const justUpdated = recentlyUpdatedIds.has(ticket.ticketId);
 
                       return (
@@ -782,7 +1023,7 @@ export function DashboardView({
                                       : 'font-medium text-[var(--fx-ink-muted)]'
                                   }`}
                                 >
-                                  {action.revisionLabel}
+                                  {formatRevisionText(ticket)}
                                 </span>
                               </div>
 
@@ -791,14 +1032,14 @@ export function DashboardView({
                                   ticket.status
                                 )}`}
                               >
-                                {ticket.status}
+                                {formatTicketStatusLabel(ticket.status, locale)}
                               </span>
                             </div>
 
                             {/* Garment & customer reference */}
                             <div className="mt-2.5">
                               <h2 className="text-base font-extrabold leading-snug text-[var(--fx-ink)] break-words">
-                                {ticket.garment || 'Garment pending'}
+                                {ticket.garment || t('common.garmentPending')}
                               </h2>
                               <p className="text-xs font-medium text-[var(--fx-ink-muted)] break-words">
                                 {referenceLabel}
@@ -808,7 +1049,7 @@ export function DashboardView({
                             {/* Current instruction */}
                             <div className="mt-3 border-t border-[var(--fx-ink-line)] pt-3">
                               <p className="text-xs font-semibold text-[var(--fx-ink-muted)]">
-                                Latest instruction
+                                {t('dashboard.colInstruction')}
                               </p>
                               <p className="mt-1 text-sm font-semibold leading-snug text-[var(--fx-ink)] break-words">
                                 {ticket.latestInstructionSummary}
@@ -819,16 +1060,16 @@ export function DashboardView({
                             <div className="mt-3 grid grid-cols-1 gap-2 border-t border-[var(--fx-ink-line)] pt-3 text-xs tabular-nums">
                               <div className="flex flex-wrap items-baseline justify-between gap-1">
                                 <span className="font-medium text-[var(--fx-ink-muted)]">
-                                  Instruction received
+                                  {t('dashboard.instructionReceived')}
                                 </span>
                                 <span className="font-semibold text-[var(--fx-ink)]">
-                                  {formatShopTimestamp(ticket.instructionAt, shop.timezone)}
+                                  {formatLocaleDateTime(ticket.instructionAt, locale, shop.timezone)}
                                 </span>
                               </div>
 
                               <div className="flex flex-wrap items-baseline justify-between gap-1">
                                 <span className="font-medium text-[var(--fx-ink-muted)]">
-                                  Pickup due
+                                  {t('dashboard.pickupDue')}
                                 </span>
                                 {deadline.hasPickup ? (
                                   <span
@@ -840,11 +1081,16 @@ export function DashboardView({
                                           : 'text-[var(--fx-ink)]'
                                     }`}
                                   >
-                                    {deadline.urgencyLabel ? `${deadline.urgencyLabel} · ` : ''}
-                                    {formatPickupDeadlineDisplay(ticket.pickupDeadline, shop.timezone)}
+                                    {urgencyText ? `${urgencyText} · ` : ''}
+                                    {formatLocalePickupDeadline(
+                                      ticket.pickupDeadline,
+                                      locale,
+                                      shop.timezone,
+                                      t('common.notSet')
+                                    )}
                                   </span>
                                 ) : (
-                                  <span className="text-[var(--fx-ink-muted)]">Not set</span>
+                                  <span className="text-[var(--fx-ink-muted)]">{t('common.notSet')}</span>
                                 )}
                               </div>
                             </div>
@@ -862,18 +1108,20 @@ export function DashboardView({
                                     : 'border-[var(--fx-ink)]/30 bg-[var(--fx-cream)] text-[var(--fx-ink)]'
                               }`}
                             >
-                              <span>{action.label}</span>
+                              <span>{formatActionLabel(ticket, action.isChangedAwaitingReview)}</span>
                               <ArrowRight className="h-4 w-4 shrink-0" aria-hidden="true" />
                             </Link>
-                            {onDeleteTicket && (
+                            {onDeleteTicket && !isOfflineReadOnly && (
                               <button
                                 type="button"
-                                aria-label={`Delete ticket ${ticket.ticketNumber}`}
+                                aria-label={t('dashboard.deleteTicketAria', {
+                                  ticketNumber: ticket.ticketNumber,
+                                })}
                                 onClick={() => askDelete(ticket)}
                                 className="fx-focus mx-auto mt-2 flex w-fit min-h-[36px] items-center gap-1.5 rounded-[8px] border border-[var(--fx-ink-line)] bg-[var(--fx-cream-card)] px-3 py-1.5 text-xs font-semibold text-[var(--fx-ink-muted)] transition-colors duration-150 hover:border-red-800/50 hover:bg-red-50 hover:text-red-800"
                               >
                                 <Trash2 className="h-4 w-4" aria-hidden="true" />
-                                <span>Delete ticket</span>
+                                <span>{t('dashboard.deleteTicket')}</span>
                               </button>
                             )}
                           </div>
@@ -887,19 +1135,156 @@ export function DashboardView({
           </>
         )}
       </div>
+
+      {/* Accessible delete confirmation dialog (no window.confirm) */}
+      {pendingDeleteTicket && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="delete-ticket-dialog-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4"
+        >
+          <div className="w-full max-w-sm rounded-[12px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-cream-card)] p-5 sm:p-6 fx-editorial-shadow space-y-4">
+            <h2
+              id="delete-ticket-dialog-title"
+              className="text-base font-extrabold text-[var(--fx-ink)]"
+            >
+              {t('dashboard.deleteTicket')}
+            </h2>
+            <p className="text-sm leading-relaxed text-[var(--fx-ink-muted)]">
+              {t('dashboard.deleteConfirm', {
+                ticketNumber: pendingDeleteTicket.ticketNumber,
+              })}
+            </p>
+            <div className="flex items-center justify-end gap-2.5 pt-1">
+              <button
+                type="button"
+                onClick={() => setPendingDeleteTicket(null)}
+                className="fx-focus min-h-[44px] rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-transparent px-4 py-2 text-sm font-semibold text-[var(--fx-ink)]"
+              >
+                {t('common.cancel')}
+              </button>
+              <button
+                type="button"
+                onClick={confirmDelete}
+                className="fx-focus min-h-[44px] rounded-[8px] border-[1.5px] border-red-800 bg-red-700 px-4 py-2 text-sm font-bold text-white hover:bg-red-800"
+              >
+                {t('dashboard.deleteTicket')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </MotionConfig>
   );
 }
 
 function DashboardInner() {
   const { shop, storageMode, firebaseUser } = useAuth();
+  const { locale, t } = useLocale();
+  const isOnline = useOnlineStatus();
 
   const [tickets, setTickets] = useState<TicketRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<{ message: string; code?: string } | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
 
   const activeShopId = shop?.shopId ?? null;
+  const signedInUid = storageMode === 'firebase' && firebaseUser ? firebaseUser.uid : null;
+
+  const emptySubscribe = useCallback(() => () => {}, []);
+  const idbSupported = useSyncExternalStore(
+    emptySubscribe,
+    () => isIndexedDBSupported(),
+    () => true
+  );
+
+  const subscribeTrustedOffline = useCallback((onChange: () => void) => {
+    if (typeof window === 'undefined') return () => {};
+    const onChanged = () => onChange();
+    window.addEventListener('btc:trusted-offline-changed', onChanged);
+    window.addEventListener('storage', onChanged);
+    const unsubWipe = subscribeOfflineSessionWipe((evt) => {
+      if (evt.type === 'SIGN_OUT' || evt.type === 'ACCOUNT_SWITCH' || evt.type === 'TRUST_REVOKED') {
+        onChange();
+      }
+    });
+    return () => {
+      window.removeEventListener('btc:trusted-offline-changed', onChanged);
+      window.removeEventListener('storage', onChanged);
+      unsubWipe();
+    };
+  }, []);
+
+  const trustedOffline = useSyncExternalStore(
+    subscribeTrustedOffline,
+    () => (signedInUid ? isTrustedOfflineEnabledForUid(signedInUid) : false),
+    () => false
+  );
+
+  const [offlineSnapshot, setOfflineSnapshot] = useState<OfflineQueueSnapshot | null>(null);
+
+  useEffect(() => {
+    return subscribeOfflineSessionWipe((evt) => {
+      if (evt.type === 'SIGN_OUT' || evt.type === 'ACCOUNT_SWITCH' || evt.type === 'TRUST_REVOKED') {
+        setOfflineSnapshot(null);
+      }
+    });
+  }, []);
+
+  // Load any saved trusted-device snapshot when offline or on initial mount
+  useEffect(() => {
+    if (!signedInUid || !trustedOffline) {
+      return;
+    }
+    let active = true;
+    void loadOfflineQueueSnapshot(signedInUid).then((snap) => {
+      if (active) {
+        setOfflineSnapshot(snap);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [signedInUid, trustedOffline, isOnline]);
+
+  // Persist minimized non-PII queue snapshot strictly when online, signed-in, and opted-in
+  useEffect(() => {
+    if (
+      !signedInUid ||
+      !shop ||
+      storageMode !== 'firebase' ||
+      !trustedOffline ||
+      !isOnline ||
+      loading ||
+      error
+    ) {
+      return;
+    }
+
+    let active = true;
+    const epoch = getActiveSessionEpoch() || setActiveOfflineSession(signedInUid);
+    const snapshot = buildMinimalOfflineSnapshot({
+      uid: signedInUid,
+      sessionEpoch: epoch,
+      shop,
+      tickets,
+    });
+    void saveOfflineQueueSnapshot(snapshot).then(() => {
+      if (active) {
+        setOfflineSnapshot(snapshot);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [signedInUid, shop, storageMode, trustedOffline, isOnline, loading, error, tickets]);
+
+  const effectiveOfflineSnapshot =
+    signedInUid && trustedOffline && offlineSnapshot?.uid === signedInUid
+      ? offlineSnapshot
+      : null;
 
   useEffect(() => {
     if (!activeShopId) return;
@@ -983,10 +1368,20 @@ function DashboardInner() {
         >
           <span>
             {guestMove.state === 'moving'
-              ? `Moving ${guestMove.count} guest ticket${guestMove.count === 1 ? '' : 's'} to your shop…`
+              ? t(
+                  getPluralCategory(guestMove.count, locale) === 'one'
+                    ? 'dashboard.guestMovingOne'
+                    : 'dashboard.guestMovingOther',
+                  { count: formatLocaleNumber(guestMove.count, locale) }
+                )
               : guestMove.state === 'done'
-                ? `${guestMove.count} guest ticket${guestMove.count === 1 ? '' : 's'} added to your shop.`
-                : 'Some guest tickets could not be moved yet. They are still saved in this browser.'}
+                ? t(
+                    getPluralCategory(guestMove.count, locale) === 'one'
+                      ? 'dashboard.guestDoneOne'
+                      : 'dashboard.guestDoneOther',
+                    { count: formatLocaleNumber(guestMove.count, locale) }
+                  )
+                : t('dashboard.guestFailed')}
           </span>
           {guestMove.state === 'failed' ? (
             <button
@@ -994,7 +1389,7 @@ function DashboardInner() {
               onClick={() => runGuestMigration(shop.shopId)}
               className="fx-focus rounded-[8px] border border-stone-400 px-3 py-1 font-semibold hover:bg-white"
             >
-              Try again
+              {t('common.tryAgain')}
             </button>
           ) : guestMove.state === 'done' ? (
             <button
@@ -1002,23 +1397,33 @@ function DashboardInner() {
               onClick={() => setGuestMove(null)}
               className="fx-focus rounded-[8px] px-3 py-1 font-semibold hover:bg-white"
             >
-              Dismiss
+              {t('common.dismiss')}
             </button>
           ) : null}
         </div>
       )}
-    <DashboardView
-      shop={shop}
-      tickets={tickets}
-      loading={loading}
-      error={error}
-      onRetryLoad={handleRetryLoad}
-      onDeleteTicket={(ticket) => {
-        deleteTicket(storageMode, shop.shopId, ticket.ticketId).catch((err: unknown) => {
-          window.alert(err instanceof Error ? err.message : 'Could not delete this ticket.');
-        });
-      }}
-    />
+      <DashboardView
+        shop={shop}
+        tickets={tickets}
+        loading={loading}
+        error={error}
+        onRetryLoad={handleRetryLoad}
+        isOnline={isOnline}
+        isCloudMode={storageMode === 'firebase'}
+        trustedOffline={trustedOffline}
+        indexedDbSupported={idbSupported}
+        offlineSnapshot={effectiveOfflineSnapshot}
+        deleteError={deleteError}
+        onDismissDeleteError={() => setDeleteError(null)}
+        onDeleteTicket={(ticket) => {
+          setDeleteError(null);
+          deleteTicket(storageMode, shop.shopId, ticket.ticketId).catch((err: unknown) => {
+            setDeleteError(
+              err instanceof Error ? err.message : 'Could not delete this ticket.'
+            );
+          });
+        }}
+      />
     </>
   );
 }

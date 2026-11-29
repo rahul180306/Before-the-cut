@@ -37,6 +37,8 @@ import { AudioWaveform } from './AudioWaveform';
 import { GoldPin } from '@/components/queue/QueueBits';
 import { TicketPreviewStrip, ScriptBadge, ClipTape } from './VoiceCaptureBits';
 
+export type VoiceSttEngineChoice = 'auto' | 'gemini' | 'sarvam' | 'groq';
+
 export type VoiceRecordingState = 'idle' | 'recording' | 'transcribing';
 export type DraftSyncStatus =
   | 'idle'
@@ -62,6 +64,8 @@ export interface VoiceCaptureStageProps {
   onSpeakerChange: (speaker: DraftTurnSpeaker) => void;
   spokenLanguageCode: SarvamSttLanguageCode;
   onSpokenLanguageCodeChange: (code: SarvamSttLanguageCode) => void;
+  sttProvider?: VoiceSttEngineChoice;
+  onSttProviderChange?: (provider: VoiceSttEngineChoice) => void;
   recordingState: VoiceRecordingState;
   elapsedSeconds: number;
   activeStream: MediaStream | null;
@@ -103,6 +107,8 @@ export function VoiceCaptureStage({
   onSpeakerChange,
   spokenLanguageCode,
   onSpokenLanguageCodeChange,
+  sttProvider = 'auto',
+  onSttProviderChange,
   recordingState,
   elapsedSeconds,
   activeStream,
@@ -330,6 +336,26 @@ export function VoiceCaptureStage({
             </option>
           ))}
         </select>
+        {!isGuest && onSttProviderChange && (
+          <>
+            <label htmlFor="voice-stt-provider" className="sr-only">
+              Speech recognition engine
+            </label>
+            <select
+              id="voice-stt-provider"
+              value={sttProvider}
+              disabled={isRecording || isTranscribing}
+              onChange={(e) => onSttProviderChange(e.target.value as VoiceSttEngineChoice)}
+              title="Speech recognition provider"
+              className="fx-focus min-h-[42px] rounded-[8px] border border-[var(--fx-ink)]/35 bg-[var(--fx-cream-card)] px-2 py-1.5 text-xs font-semibold text-[var(--fx-ink)] hover:border-[var(--fx-ink)] disabled:opacity-60"
+            >
+              <option value="auto">STT: Auto</option>
+              <option value="gemini">Gemini 3.5</option>
+              <option value="sarvam">Sarvam</option>
+              <option value="groq">Groq</option>
+            </select>
+          </>
+        )}
       </div>
     </div>
   );
@@ -465,7 +491,7 @@ export function VoiceCaptureStage({
         </div>
       ) : (
         <p className="max-w-lg text-xs leading-relaxed text-[var(--fx-ink-muted)]">
-          Ask the customer for permission before recording. Audio may be transcribed with Sarvam or Groq and is never stored.
+          Ask the customer for permission before recording. Audio may be transcribed with Sarvam, Gemini 3.5 Transcribe, or Groq and is never stored.
         </p>
       )}
     </div>

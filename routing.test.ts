@@ -6,6 +6,7 @@ import {
   resolveRouteAccess,
   safeWorkspaceNextPath,
 } from './lib/route-guards.ts';
+import { MESSAGES_EN } from './lib/i18n/messages-en.ts';
 
 const ROOT = process.cwd();
 
@@ -112,7 +113,8 @@ test('auth and routing components do not store login flags in localStorage or du
   );
 
   const shellSrc = readProjectFile('components/ProtectedWorkspaceShell.tsx');
-  assert.match(shellSrc, /Retry shop setup/);
+  assert.match(shellSrc, /t\('signIn\.retrySetup'\)/);
+  assert.equal(MESSAGES_EN['signIn.retrySetup'], 'Retry shop setup');
   assert.match(shellSrc, /resolveRouteAccess\('protected', status, '\/dashboard', isGuest\)/);
 });
 

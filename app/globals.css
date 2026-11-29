@@ -46,6 +46,11 @@ body {
   -moz-osx-font-smoothing: grayscale;
 }
 
+html[data-ui-locale="ta-IN"] body {
+  font-family: var(--font-tamil);
+  line-height: 1.58;
+}
+
 .fx-editorial-shadow {
   box-shadow: 4px 4px 0 0 var(--fx-ink);
 }

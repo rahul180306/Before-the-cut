@@ -567,21 +567,19 @@ test('Groq fallback failure modes, locale mapping, filename sanitization, and en
   const extractServer = readProjectFile('lib/voice-extract-server.ts');
 
   assert.match(envExample, /^GROQ_API_KEY=/m);
+  assert.match(envExample, /^GEMINI_API_KEY=/m);
   assert.equal(envExample.includes('GEMINI_VOICE_MODEL'), false, 'GEMINI_VOICE_MODEL must be removed');
-  assert.equal(envExample.includes('GEMINI_API_KEY'), false, 'GEMINI_API_KEY must be removed from voice env example');
   assert.equal(envExample.includes('NEXT_PUBLIC_GROQ'), false);
   assert.equal(envExample.includes('NEXT_PUBLIC_GEMINI'), false);
   assert.equal(voiceStage.includes('GROQ_API_KEY'), false);
   assert.equal(voiceStage.includes('GEMINI_API_KEY'), false);
-  assert.equal(/gemini/i.test(voiceStage), false, 'VoiceCaptureStage must not mention Gemini');
-  assert.equal(/gemini/i.test(transcribeServer), false, 'voice-transcribe-server must not reference Gemini');
   assert.equal(/gemini/i.test(extractServer), false, 'voice-extract-server must not reference Gemini');
   assert.equal(
     fs.existsSync(path.join(ROOT, 'lib/gemini-voice-server.ts')),
     false,
     'Orphaned lib/gemini-voice-server.ts must be deleted'
   );
-  assert.match(voiceStage, /Sarvam or Groq/);
+  assert.match(voiceStage, /Sarvam, Gemini 3\.5 Transcribe, or Groq/);
   assert.match(voiceStage, /never stored/);
   assert.match(voiceStage, /speechSynthesis/);
   assert.match(voiceStage, /Read aloud/);

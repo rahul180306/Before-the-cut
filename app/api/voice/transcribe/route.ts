@@ -1,7 +1,10 @@
 import { NextResponse } from 'next/server';
 import { ServerAuthError, verifyRequestAuth } from '@/lib/server-auth';
 import { SarvamConfigError, SarvamUpstreamError } from '@/lib/sarvam-server';
+import { resolveProxySafeErrorStatus } from '@/lib/assistant-engine';
 import {
+  isValidVoiceSttProviderChoice,
+  parseVoiceSttProviderChoice,
   transcribeAudioWithFallback,
   TranscriptionConfigError,
   TranscriptionUpstreamError,
@@ -15,7 +18,10 @@ import {
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
-const NO_STORE_HEADERS = { 'Cache-Control': 'no-store' };
+const NO_STORE_HEADERS = {
+  'Cache-Control': 'no-store',
+  'X-BTC-API-Route': 'voice-transcribe',
+};
 
 export async function POST(req: Request) {
   try {
@@ -59,6 +65,22 @@ export async function POST(req: Request) {
       languageCode = rawLang.trim() as SarvamSttLanguageCode;
     }
 
+    const rawProvider = formData.get('provider');
+    let requestProvider: string | undefined;
+    if (typeof rawProvider === 'string' && rawProvider.trim()) {
+      if (!isValidVoiceSttProviderChoice(rawProvider)) {
+        return NextResponse.json(
+          {
+            error: 'Unsupported speech recognition provider. Choose auto, gemini, sarvam, or groq.',
+            code: 'INVALID_STT_PROVIDER',
+          },
+          { status: 400, headers: NO_STORE_HEADERS }
+        );
+      }
+      requestProvider = rawProvider.trim();
+    }
+    const preferredProvider = parseVoiceSttProviderChoice(requestProvider);
+
     const validation = validateAudioUpload(fileEntry.size, fileEntry.type);
     if (!validation.ok) {
       return NextResponse.json(
@@ -78,12 +100,14 @@ export async function POST(req: Request) {
       mimeType: validation.normalizedMime,
       fileName: originalFileName,
       languageCode,
+      preferredProvider,
     });
 
     return NextResponse.json(
       {
         transcript: result.transcript,
         detectedLanguageCode: result.detectedLanguageCode,
+        provider: result.provider,
         capturedAt: new Date().toISOString(),
       },
       { status: 200, headers: NO_STORE_HEADERS }
@@ -92,19 +116,19 @@ export async function POST(req: Request) {
     if (err instanceof ServerAuthError) {
       return NextResponse.json(
         { error: err.message, code: 'AUTH_REQUIRED' },
-        { status: err.status, headers: NO_STORE_HEADERS }
+        { status: resolveProxySafeErrorStatus(err.status), headers: NO_STORE_HEADERS }
       );
     }
     if (err instanceof SarvamConfigError || err instanceof TranscriptionConfigError) {
       return NextResponse.json(
         { error: err.message, code: 'TRANSCRIPTION_NOT_CONFIGURED' },
-        { status: err.status, headers: NO_STORE_HEADERS }
+        { status: resolveProxySafeErrorStatus(err.status), headers: NO_STORE_HEADERS }
       );
     }
     if (err instanceof SarvamUpstreamError || err instanceof TranscriptionUpstreamError) {
       return NextResponse.json(
         { error: err.message, code: err.code },
-        { status: err.status, headers: NO_STORE_HEADERS }
+        { status: resolveProxySafeErrorStatus(err.status), headers: NO_STORE_HEADERS }
       );
     }
     return NextResponse.json(

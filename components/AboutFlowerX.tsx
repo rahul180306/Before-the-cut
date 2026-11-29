@@ -12,6 +12,7 @@ import {
 } from 'motion/react';
 import { ArrowRight, ArrowUpRight, Laptop, Smartphone } from 'lucide-react';
 import { SITE_CONTENT } from '@/lib/content';
+import { useLocale } from '@/components/LocaleProvider';
 
 interface PillarItem {
   number: string;
@@ -212,8 +213,8 @@ function PillarCard({
 }
 
 export function AboutFlowerX() {
-  const { id, kicker, heading, paragraphs, plannedNoteLabel, plannedNoteValue } =
-    SITE_CONTENT.about;
+  const { id } = SITE_CONTENT.about;
+  const { t } = useLocale();
 
   const sectionRef = useRef<HTMLElement>(null);
   const reducedMotion = Boolean(useReducedMotion());
@@ -230,16 +231,35 @@ export function AboutFlowerX() {
   });
   const railScaleX = useTransform(smoothProgress, [0, 1], [0.14, 1]);
 
-  const { coreQuestion, pillars } = splitNarrativeBeats(
-    paragraphs,
-    plannedNoteLabel,
-    plannedNoteValue,
-  );
+  const kicker = t('landing.aboutKicker');
+  const headingLead = t('landing.aboutHeadingLead');
+  const headingAccent = t('landing.aboutHeadingAccent');
+  const plannedNoteLabel = t('landing.aboutPlannedLabel');
+  const plannedNoteValue = t('landing.aboutPlannedValue');
+  const coreQuestion = t('landing.aboutQuote');
+  const pillars: PillarItem[] = [
+    {
+      number: '01',
+      title: t('landing.aboutPillar1Title'),
+      body: t('landing.aboutPillar1Body'),
+      detail: t('landing.aboutPillar1Detail'),
+    },
+    {
+      number: '02',
+      title: t('landing.aboutPillar2Title'),
+      body: t('landing.aboutPillar2Body'),
+      detail: t('landing.aboutPillar2Detail'),
+    },
+    {
+      number: '03',
+      title: t('landing.aboutPillar3Title'),
+      body: t('landing.aboutPillar3Body'),
+      detail: `${plannedNoteLabel} · ${plannedNoteValue}`,
+      isRoadmap: true,
+    },
+  ];
+  void splitNarrativeBeats;
   const activePillar = pillars[activeIndex] ?? pillars[0];
-
-  const headingParts = heading.split(' ');
-  const headingLead = headingParts.slice(0, -1).join(' ');
-  const headingAccent = headingParts.slice(-1)[0] ?? heading;
 
   return (
     <section

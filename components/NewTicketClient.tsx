@@ -4,13 +4,18 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { MotionConfig } from 'motion/react';
-import { ArrowLeft, Keyboard, Mic, RotateCcw } from 'lucide-react';
+import { ArrowLeft, Keyboard, Mic, RotateCcw, WifiOff } from 'lucide-react';
 import { useAuth } from './AuthProvider';
+import { useLocale } from './LocaleProvider';
+import { LanguageSwitcher } from './LanguageSwitcher';
+import { useMicCoordinator } from './MicCoordinatorProvider';
+import { useOnlineStatus } from '@/lib/use-online-status';
 import { ProtectedWorkspaceShell } from './ProtectedWorkspaceShell';
 import {
   VoiceCaptureStage,
   type DraftSyncStatus,
   type VoiceRecordingState,
+  type VoiceSttEngineChoice,
 } from './new-ticket/VoiceCaptureStage';
 import { ManualEntryStage } from './new-ticket/ManualEntryStage';
 import { TicketReviewStage } from './new-ticket/TicketReviewStage';
@@ -117,6 +122,9 @@ function mapMediaErrorState(err: unknown): MicIssueState {
 
 function NewTicketInner() {
   const { shop, firebaseUser, storageMode, isGuest } = useAuth();
+  const { t } = useLocale();
+  const { acquireMic, releaseMic } = useMicCoordinator();
+  const isOnline = useOnlineStatus();
   const router = useRouter();
 
   // Stable idempotency key + monotonic session guard so stale requests never cross drafts
@@ -169,6 +177,7 @@ function NewTicketInner() {
   const [speaker, setSpeaker] = useState<DraftTurnSpeaker>('customer');
   const [spokenLanguageCode, setSpokenLanguageCode] =
     useState<SarvamSttLanguageCode>('unknown');
+  const [sttProvider, setSttProvider] = useState<VoiceSttEngineChoice>('auto');
   const [turns, setTurns] = useState<DraftConversationTurn[]>([]);
   const turnsRef = useRef<DraftConversationTurn[]>([]);
 
@@ -260,7 +269,8 @@ function NewTicketInner() {
     }
     mediaRecorderRef.current = null;
     setActiveStream(null);
-  }, []);
+    releaseMic('new-ticket');
+  }, [releaseMic]);
 
   // Check upfront if browser lacks MediaRecorder / getUserMedia support (after mount to avoid SSR hydration mismatch)
   useEffect(() => {
@@ -1111,6 +1121,9 @@ function NewTicketInner() {
         const ext = fileExtensionForAudioMime(validation.normalizedMime);
         formData.append('file', blob, `instruction.${ext}`);
         formData.append('languageCode', clipLang);
+        if (sttProvider !== 'auto') {
+          formData.append('provider', sttProvider);
+        }
 
         let response: Response;
         try {
@@ -1189,7 +1202,7 @@ function NewTicketInner() {
         }
       }
     },
-    [appendAndProcessTurn, getAuthToken, isGuest, storageMode]
+    [appendAndProcessTurn, getAuthToken, isGuest, storageMode, sttProvider]
   );
 
   const stopRecording = useCallback(
@@ -1241,12 +1254,25 @@ function NewTicketInner() {
       return;
     }
 
+    if (!isOnline) {
+      setVoiceError(t('newTicket.offlineNotice'));
+      setVoiceErrorKind('temporary');
+      return;
+    }
+
+    if (!acquireMic('new-ticket')) {
+      setVoiceError(t('newTicket.micBusyByLuna'));
+      setVoiceErrorKind('temporary');
+      return;
+    }
+
     if (
       typeof navigator === 'undefined' ||
       !navigator.mediaDevices ||
       typeof navigator.mediaDevices.getUserMedia !== 'function' ||
       typeof MediaRecorder === 'undefined'
     ) {
+      releaseMic('new-ticket');
       setMicIssue({
         kind: 'unsupported-browser',
         title: 'In-browser recording is unavailable',
@@ -1259,6 +1285,7 @@ function NewTicketInner() {
 
     const mimeType = pickSupportedRecorderMime();
     if (!mimeType) {
+      releaseMic('new-ticket');
       setMicIssue({
         kind: 'unsupported-browser',
         title: 'Audio recording format unavailable',
@@ -1273,6 +1300,7 @@ function NewTicketInner() {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       if (!mountedRef.current) {
         stream.getTracks().forEach((t) => t.stop());
+        releaseMic('new-ticket');
         return;
       }
 
@@ -1356,7 +1384,7 @@ function NewTicketInner() {
       setElapsedSeconds(0);
       setMicIssue(mapMediaErrorState(err));
     }
-  }, [isGuest, releaseMicrophone, speaker, spokenLanguageCode, stopRecording, storageMode, transcribeRecordedBlob]);
+  }, [acquireMic, isGuest, isOnline, releaseMic, releaseMicrophone, speaker, spokenLanguageCode, stopRecording, storageMode, t, transcribeRecordedBlob]);
 
   const handleRetryMic = useCallback(() => {
     setMicIssue(null);
@@ -1831,8 +1859,8 @@ function NewTicketInner() {
                 className="fx-focus inline-flex min-h-[44px] items-center gap-1.5 rounded-[8px] px-2 -ml-2 text-sm font-semibold text-[var(--fx-ink-muted)] hover:text-[var(--fx-ink)] whitespace-nowrap"
               >
                 <ArrowLeft className="h-4 w-4 shrink-0" aria-hidden="true" />
-                <span className="hidden sm:inline">Back to dashboard</span>
-                <span className="sm:hidden">Dashboard</span>
+                <span className="hidden sm:inline">{t('common.backToQueue')}</span>
+                <span className="sm:hidden">{t('header.ticketsDashboard')}</span>
               </button>
             )}
 
@@ -1840,11 +1868,11 @@ function NewTicketInner() {
             <div className="min-w-0 text-center">
               <div className="flex items-center justify-center gap-2">
                 <h1 className="truncate text-[16px] sm:text-[18px] font-extrabold tracking-[-0.02em] text-[var(--fx-ink)]">
-                  {view === 'review' ? 'Review ticket' : 'New ticket'}
+                  {view === 'review' ? t('newTicket.reviewTab') : t('newTicket.title')}
                 </h1>
                 {isGuest && (
                   <span className="inline-flex shrink-0 items-center rounded-[5px] border border-[var(--fx-ink)]/40 bg-[var(--fx-gold)]/55 px-1.5 py-0.5 text-[10px] font-extrabold uppercase tracking-[0.04em] text-[var(--fx-ink)]">
-                    Guest demo
+                    {t('header.guestDemo')}
                   </span>
                 )}
               </div>
@@ -1853,8 +1881,12 @@ function NewTicketInner() {
               </p>
             </div>
 
-            {/* Right: Intentional Discard / New blank + Mode switcher */}
+            {/* Right: Language switcher + Intentional Discard / New blank + Mode switcher */}
             <div className="flex items-center gap-2 shrink-0">
+              <div className="hidden md:block">
+                <LanguageSwitcher compact />
+              </div>
+
               {hasDraftContent && recordingState === 'idle' && !submitting && (
                 <button
                   type="button"
@@ -1862,8 +1894,7 @@ function NewTicketInner() {
                   className="fx-focus inline-flex min-h-[44px] shrink-0 items-center gap-1.5 rounded-[8px] border border-[var(--fx-ink)]/25 bg-[var(--fx-cream)] px-2.5 sm:px-3 py-2 text-xs font-semibold text-[var(--fx-ink-muted)] whitespace-nowrap hover:border-[var(--fx-ink)] hover:text-[var(--fx-ink)]"
                 >
                   <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span className="hidden sm:inline">New blank</span>
-                  <span className="sm:hidden">Reset</span>
+                  <span>{t('newTicket.discard')}</span>
                 </button>
               )}
 
@@ -1874,7 +1905,7 @@ function NewTicketInner() {
                   className="fx-focus inline-flex min-h-[44px] shrink-0 items-center gap-1.5 rounded-[8px] border border-[var(--fx-ink)]/30 bg-[var(--fx-cream-card)] px-3 sm:px-3.5 py-2 text-xs sm:text-sm font-semibold text-[var(--fx-ink)] whitespace-nowrap transition-colors duration-150 hover:border-[var(--fx-ink)] hover:bg-[var(--fx-lilac)]/35"
                 >
                   <Keyboard className="h-4 w-4 text-[var(--fx-ink-muted)]" aria-hidden="true" />
-                  <span>Type instead</span>
+                  <span>{t('newTicket.manualTab')}</span>
                 </button>
               )}
 
@@ -1888,7 +1919,7 @@ function NewTicketInner() {
                   className="fx-focus inline-flex min-h-[44px] shrink-0 items-center gap-1.5 rounded-[8px] border border-[var(--fx-ink)]/30 bg-[var(--fx-cream-card)] px-3 sm:px-3.5 py-2 text-xs sm:text-sm font-semibold text-[var(--fx-ink)] whitespace-nowrap transition-colors duration-150 hover:border-[var(--fx-ink)] hover:bg-[var(--fx-lilac)]/35"
                 >
                   <Mic className="h-4 w-4 text-[var(--fx-ink-muted)]" aria-hidden="true" />
-                  <span>Back to voice</span>
+                  <span>{t('newTicket.voiceTab')}</span>
                 </button>
               )}
 
@@ -1905,20 +1936,27 @@ function NewTicketInner() {
                   {previousCaptureView === 'voice' ? (
                     <>
                       <Keyboard className="h-4 w-4 text-[var(--fx-ink-muted)]" aria-hidden="true" />
-                      <span className="hidden sm:inline">Manual view</span>
-                      <span className="sm:hidden">Manual</span>
+                      <span>{t('newTicket.manualTab')}</span>
                     </>
                   ) : (
                     <>
                       <Mic className="h-4 w-4 text-[var(--fx-ink-muted)]" aria-hidden="true" />
-                      <span className="hidden sm:inline">Add voice</span>
-                      <span className="sm:hidden">Voice</span>
+                      <span>{t('newTicket.voiceTab')}</span>
                     </>
                   )}
                 </button>
               )}
             </div>
           </div>
+          {!isOnline && !isGuest && (
+            <div
+              role="status"
+              className="border-t border-[var(--fx-ink-line)] bg-[var(--fx-gold)]/35 px-4 py-2 text-center text-xs font-bold text-[var(--fx-ink)] flex items-center justify-center gap-2"
+            >
+              <WifiOff className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>{t('newTicket.offlineNotice')}</span>
+            </div>
+          )}
         </header>
 
         {/* Active screen inside the fixed-height shell */}
@@ -1931,6 +1969,8 @@ function NewTicketInner() {
               onSpeakerChange={setSpeaker}
               spokenLanguageCode={spokenLanguageCode}
               onSpokenLanguageCodeChange={setSpokenLanguageCode}
+              sttProvider={sttProvider}
+              onSttProviderChange={setSttProvider}
               recordingState={recordingState}
               elapsedSeconds={elapsedSeconds}
               activeStream={activeStream}

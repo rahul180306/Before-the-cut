@@ -2,20 +2,29 @@
 
 import { ExternalLink } from 'lucide-react';
 import { SITE_CONTENT } from '@/lib/content';
+import { useLocale } from '@/components/LocaleProvider';
 import { BrandMark } from './BrandMark';
 import { SewingScene } from './SewingScene';
 
 export function Footer() {
+  const { t } = useLocale();
   const {
-    tagline,
     navLabel,
-    sectionLinks,
     languages,
     pilot,
-    credit,
-    repoLabel,
     repoHref,
   } = SITE_CONTENT.footer;
+
+  const sectionLinks = [
+    { label: t('landing.navHowItWorks'), href: '#how-it-works' },
+    { label: t('landing.navAbout'), href: '#about-flowerx' },
+  ];
+
+  const localizedTargets = [
+    { value: pilot.targets[0].value, label: t('landing.footerTarget1') },
+    { value: pilot.targets[1].value, label: t('landing.footerTarget2') },
+    { value: pilot.targets[2].value, label: t('landing.footerTarget3') },
+  ];
 
   return (
     <footer className="bg-[var(--fx-charcoal)] text-[var(--fx-cream)]">
@@ -29,11 +38,11 @@ export function Footer() {
           <div className="space-y-5 lg:col-span-5">
             <BrandMark variant="dark" />
             <p className="max-w-md text-[15px] leading-relaxed text-[var(--fx-charcoal-muted)] sm:text-base">
-              {tagline}
+              {t('landing.footerTagline')}
             </p>
             <div className="flex flex-wrap items-center gap-3 pt-1">
-              <span className="inline-flex items-center rounded-full border border-[var(--fx-charcoal-line)] px-3 py-1.5 text-[11px] font-semibold tracking-[0.08em] uppercase text-[var(--fx-charcoal-muted)]">
-                {credit}
+              <span className="inline-flex items-center rounded-full border border-[var(--fx-charcoal-line)] px-3 py-1.5 text-[11px] font-semibold tracking-[0.06em] uppercase text-[var(--fx-charcoal-muted)]">
+                {t('landing.footerCredit')}
               </span>
               <a
                 href={repoHref}
@@ -41,7 +50,7 @@ export function Footer() {
                 rel="noreferrer"
                 className="fx-focus-dark group inline-flex items-center gap-1.5 rounded-full border border-[var(--fx-charcoal-line)] px-3 py-1.5 text-[13px] font-medium text-[var(--fx-cream)] transition-colors duration-150 hover:border-[var(--fx-lilac)]/60 hover:text-[var(--fx-lilac)]"
               >
-                <span>{repoLabel}</span>
+                <span>{t('landing.footerRepoLabel')}</span>
                 <ExternalLink
                   className="h-3.5 w-3.5 transition-transform duration-200 group-hover:-translate-y-0.5 group-hover:translate-x-0.5"
                   strokeWidth={2}
@@ -55,7 +64,7 @@ export function Footer() {
             <div className="grid grid-cols-1 gap-x-8 gap-y-10 sm:grid-cols-3 lg:gap-x-10">
               <div>
                 <h2 className="text-[11px] font-semibold tracking-[0.14em] uppercase text-[var(--fx-lilac)]">
-                  On this page
+                  {t('landing.footerOnThisPage')}
                 </h2>
                 <ul className="mt-4 space-y-2.5">
                   {sectionLinks.map((link) => (
@@ -73,7 +82,7 @@ export function Footer() {
 
               <div>
                 <h2 className="text-[11px] font-semibold tracking-[0.14em] uppercase text-[var(--fx-lilac)]">
-                  Six languages
+                  {t('landing.footerSixLanguages')}
                 </h2>
                 <ul className="mt-4 space-y-2.5">
                   {languages.map((lang) => (
@@ -92,10 +101,10 @@ export function Footer() {
 
               <div>
                 <h2 className="text-[11px] font-semibold tracking-[0.14em] uppercase text-[var(--fx-lilac)]">
-                  {pilot.kicker}
+                  {t('landing.footerPilotKicker')}
                 </h2>
                 <ul className="mt-4 space-y-3.5">
-                  {pilot.targets.map((target) => (
+                  {localizedTargets.map((target) => (
                     <li key={target.value} className="flex items-baseline gap-2.5">
                       <span className="shrink-0 font-serif text-[22px] leading-none text-[var(--fx-gold)]">
                         {target.value}
@@ -107,7 +116,7 @@ export function Footer() {
                   ))}
                 </ul>
                 <p className="mt-4 text-[12px] leading-relaxed text-[var(--fx-charcoal-muted)]/80">
-                  {pilot.scope}
+                  {t('landing.footerPilotScope')}
                 </p>
               </div>
             </div>
