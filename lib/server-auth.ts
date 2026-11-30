@@ -100,3 +100,50 @@ export async function verifyRequestAuth(
   }
   return verifyFirebaseIdToken(token, fetchImpl);
 }
+
+const rateBuckets = new Map<string, Map<string, number[]>>();
+
+/**
+ * In-memory per-UID sliding-window rate limiter to protect paid provider routes
+ * against accidental loops or single-account abuse.
+ */
+export function checkPerUidRateLimit(params: {
+  scope: string;
+  uid: string;
+  maxRequests: number;
+  windowMs?: number;
+  nowMs?: number;
+}): { limited: boolean; retryAfterSeconds: number } {
+  const windowMs = params.windowMs ?? 60_000;
+  const nowMs = params.nowMs ?? Date.now();
+  let scopeMap = rateBuckets.get(params.scope);
+  if (!scopeMap) {
+    scopeMap = new Map<string, number[]>();
+    rateBuckets.set(params.scope, scopeMap);
+  }
+
+  // Keep memory bounded across long-lived instances
+  if (scopeMap.size > 500) {
+    for (const [key, timestamps] of scopeMap.entries()) {
+      const fresh = timestamps.filter((ts) => nowMs - ts < windowMs);
+      if (fresh.length === 0) {
+        scopeMap.delete(key);
+      } else {
+        scopeMap.set(key, fresh);
+      }
+    }
+  }
+
+  const existing = scopeMap.get(params.uid) ?? [];
+  const recent = existing.filter((ts) => nowMs - ts < windowMs);
+  if (recent.length >= params.maxRequests) {
+    scopeMap.set(params.uid, recent);
+    const oldest = recent[0] ?? nowMs;
+    const retryAfterSeconds = Math.max(1, Math.ceil((oldest + windowMs - nowMs) / 1000));
+    return { limited: true, retryAfterSeconds };
+  }
+
+  recent.push(nowMs);
+  scopeMap.set(params.uid, recent);
+  return { limited: false, retryAfterSeconds: 0 };
+}

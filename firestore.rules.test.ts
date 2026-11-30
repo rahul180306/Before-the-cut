@@ -154,10 +154,23 @@ test('firestore.rules enforces strict shop ownership, immutable shop identity, v
   assert.match(rules, /request\.resource\.data\.shopCode == resource\.data\.shopCode/);
   assert.match(rules, /request\.resource\.data\.createdAt == resource\.data\.createdAt/);
   assert.match(rules, /resource\.data\.status != 'Completed'/);
+  assert.match(rules, /resource\.data\.status != 'Cancelled'/);
+  assert.match(rules, /status == 'Cancelled'/);
+  assert.match(rules, /cancelledFromStatus/);
+  assert.match(rules, /importedFromGuestId/);
   // Action 4: an accidentally completed ticket can be reopened to Ready for work
   assert.match(
     rules,
     /resource\.data\.status == 'Completed'\s*&& request\.resource\.data\.status == 'Ready for work'/
+  );
+  // Action 5 & 6: cancel and restore transitions require cancelledFromStatus consistency
+  assert.match(
+    rules,
+    /isValidCancellableStatus\(resource\.data\.status\)\s*&& request\.resource\.data\.status == 'Cancelled'\s*&& request\.resource\.data\.cancelledFromStatus == resource\.data\.status/
+  );
+  assert.match(
+    rules,
+    /resource\.data\.status == 'Cancelled'\s*&& 'cancelledFromStatus' in resource\.data\s*&& isValidCancellableStatus\(resource\.data\.cancelledFromStatus\)\s*&& request\.resource\.data\.status == resource\.data\.cancelledFromStatus/
   );
   // Shop owners can delete their own tickets; shop profiles stay undeletable
   assert.match(rules, /allow delete: if isShopOwner\(shopId\) && isValidId\(ticketId\);/);

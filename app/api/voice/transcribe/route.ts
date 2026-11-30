@@ -1,5 +1,9 @@
 import { NextResponse } from 'next/server';
-import { ServerAuthError, verifyRequestAuth } from '@/lib/server-auth';
+import {
+  checkPerUidRateLimit,
+  ServerAuthError,
+  verifyRequestAuth,
+} from '@/lib/server-auth';
 import { SarvamConfigError, SarvamUpstreamError } from '@/lib/sarvam-server';
 import { resolveProxySafeErrorStatus } from '@/lib/assistant-engine';
 import {
@@ -20,17 +24,39 @@ export const dynamic = 'force-dynamic';
 
 const NO_STORE_HEADERS = {
   'Cache-Control': 'no-store',
+  Vary: 'Authorization',
   'X-BTC-API-Route': 'voice-transcribe',
 };
 
 export async function POST(req: Request) {
   try {
-    await verifyRequestAuth(req);
+    const session = await verifyRequestAuth(req);
+    const rate = checkPerUidRateLimit({
+      scope: 'voice-transcribe',
+      uid: session.uid,
+      maxRequests: 25,
+      windowMs: 60_000,
+    });
+    if (rate.limited) {
+      return NextResponse.json(
+        {
+          error: 'Voice transcription is temporarily busy for this account. Please wait a moment and try again.',
+          code: 'RATE_LIMITED',
+        },
+        {
+          status: 429,
+          headers: {
+            ...NO_STORE_HEADERS,
+            'Retry-After': String(rate.retryAfterSeconds),
+          },
+        }
+      );
+    }
 
     const contentType = req.headers.get('content-type') || '';
     if (!contentType.toLowerCase().includes('multipart/form-data')) {
       return NextResponse.json(
-        { error: 'Expected multipart/form-data audio upload.' },
+        { error: 'Expected multipart/form-data audio upload.', code: 'INVALID_INPUT' },
         { status: 400, headers: NO_STORE_HEADERS }
       );
     }
@@ -40,7 +66,7 @@ export async function POST(req: Request) {
       formData = await req.formData();
     } catch {
       return NextResponse.json(
-        { error: 'Could not read the uploaded audio form data.' },
+        { error: 'Could not read the uploaded audio form data.', code: 'INVALID_INPUT' },
         { status: 400, headers: NO_STORE_HEADERS }
       );
     }
@@ -48,7 +74,7 @@ export async function POST(req: Request) {
     const fileEntry = formData.get('file');
     if (!(fileEntry instanceof Blob)) {
       return NextResponse.json(
-        { error: 'No audio clip was provided. Please record again or type below.' },
+        { error: 'No audio clip was provided. Please record again or type below.', code: 'INVALID_INPUT' },
         { status: 400, headers: NO_STORE_HEADERS }
       );
     }
@@ -58,7 +84,7 @@ export async function POST(req: Request) {
     if (typeof rawLang === 'string' && rawLang.trim()) {
       if (!isValidSttLanguageCode(rawLang.trim())) {
         return NextResponse.json(
-          { error: 'Selected spoken language is not supported.' },
+          { error: 'Selected spoken language is not supported.', code: 'INVALID_INPUT' },
           { status: 400, headers: NO_STORE_HEADERS }
         );
       }
@@ -83,7 +109,7 @@ export async function POST(req: Request) {
     const validation = validateAudioUpload(fileEntry.size, fileEntry.type);
     if (!validation.ok) {
       return NextResponse.json(
-        { error: validation.error },
+        { error: validation.error, code: 'INVALID_INPUT' },
         { status: 400, headers: NO_STORE_HEADERS }
       );
     }

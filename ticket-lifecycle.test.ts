@@ -1,6 +1,15 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { buildReopenedTicket, canReopenTicket } from './lib/types.ts';
+import {
+  buildReopenedTicket,
+  canReopenTicket,
+  TicketStateConflictError,
+  validateAddRevisionAttempt,
+  validateCancelAttempt,
+  validateConfirmationAttempt,
+  validateMarkCompletedAttempt,
+  validateRestoreAttempt,
+} from './lib/types.ts';
 import type { TicketRecord } from './lib/types.ts';
 
 // Clearly labelled test fixture for Before the Cut ticket-lifecycle verification
@@ -46,5 +55,46 @@ test('only completed tickets can be reopened', () => {
   assert.equal(canReopenTicket({ status: 'Ready for work' }), false);
   assert.throws(() =>
     buildReopenedTicket(FIXTURE_READY_DUE_TODAY, '2026-11-28T10:00:00.000Z')
+  );
+});
+
+test('cancelled tickets reject corrections, confirmations, and completion until restored', () => {
+  const cancelled: TicketRecord = {
+    ...FIXTURE_READY_DUE_TODAY,
+    status: 'Cancelled',
+    cancelledAt: '2026-11-28T09:00:00.000Z',
+    cancelledFromStatus: 'Ready for work',
+  };
+
+  assert.throws(
+    () => validateAddRevisionAttempt(cancelled),
+    (err: unknown) => err instanceof TicketStateConflictError && err.currentStatus === 'Cancelled'
+  );
+  assert.throws(
+    () => validateConfirmationAttempt(cancelled, 1),
+    (err: unknown) => err instanceof TicketStateConflictError && err.currentStatus === 'Cancelled'
+  );
+  assert.throws(
+    () => validateMarkCompletedAttempt(cancelled),
+    (err: unknown) => err instanceof TicketStateConflictError && err.currentStatus === 'Cancelled'
+  );
+
+  const restoredTarget = validateRestoreAttempt(cancelled, 1);
+  assert.equal(restoredTarget, 'Ready for work');
+});
+
+test('completed tickets cannot be directly cancelled and unconfirmed tickets cannot complete', () => {
+  assert.throws(
+    () => validateCancelAttempt({ ...FIXTURE_READY_DUE_TODAY, status: 'Completed' }),
+    (err: unknown) => err instanceof TicketStateConflictError
+  );
+  assert.throws(
+    () =>
+      validateMarkCompletedAttempt({
+        status: 'Awaiting confirmation',
+        latestRevisionNumber: 2,
+        confirmedRevisionNumber: 0,
+      }),
+    (err: unknown) => err instanceof TicketStateConflictError
   );
 });

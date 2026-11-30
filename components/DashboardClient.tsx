@@ -27,12 +27,15 @@ import {
   VoiceNoteBubble,
 } from '@/components/queue/QueueBits';
 import { TailorShears } from '@/components/signin/TailorShears';
+import { GuestImportModal } from '@/components/GuestImportModal';
 import { ProtectedWorkspaceShell } from './ProtectedWorkspaceShell';
 import {
   deleteTicket,
+  getGuestImportInventory,
   listGuestCreatedTickets,
   migrateGuestTicketsToShop,
   subscribeTickets,
+  type GuestImportInventory,
 } from '@/lib/ticket-store';
 import { FirestoreDiagnosticError } from '@/lib/firebase';
 import {
@@ -1393,6 +1396,49 @@ function DashboardInner() {
     };
   }, [activeShopId, reloadNonce, storageMode]);
 
+  const [guestImportOpen, setGuestImportOpen] = useState(false);
+  const [guestInventory, setGuestInventory] = useState<GuestImportInventory>({
+    eligible: [],
+    excludedSamples: [],
+    alreadyImported: [],
+  });
+
+  const refreshGuestInventory = useCallback(() => {
+    if (!signedInUid) {
+      setGuestInventory({ eligible: [], excludedSamples: [], alreadyImported: [] });
+      return;
+    }
+    setGuestInventory(getGuestImportInventory(signedInUid));
+  }, [signedInUid]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || storageMode !== 'firebase' || !signedInUid) {
+      return;
+    }
+    const openImport = () => {
+      refreshGuestInventory();
+      setGuestImportOpen(true);
+    };
+    const onOpenEvent = () => openImport();
+    const onInventoryChanged = () => refreshGuestInventory();
+    window.addEventListener('btc:open-guest-import', onOpenEvent);
+    window.addEventListener('btc:guest-inventory-changed', onInventoryChanged);
+
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('importGuest') === '1') {
+      openImport();
+      params.delete('importGuest');
+      const nextSearch = params.toString();
+      const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`;
+      window.history.replaceState({}, '', nextUrl);
+    }
+
+    return () => {
+      window.removeEventListener('btc:open-guest-import', onOpenEvent);
+      window.removeEventListener('btc:guest-inventory-changed', onInventoryChanged);
+    };
+  }, [storageMode, signedInUid, refreshGuestInventory]);
+
   const [guestMove, setGuestMove] = useState<
     { state: 'moving'; count: number } | { state: 'done'; count: number } | { state: 'failed' } | null
   >(null);
@@ -1400,16 +1446,20 @@ function DashboardInner() {
 
   const runGuestMigration = useCallback(
     (shopId: string) => {
-      const count = listGuestCreatedTickets().length;
+      const count = listGuestCreatedTickets(shopId).length;
       if (count === 0) return;
       setGuestMove({ state: 'moving', count });
       migrateGuestTicketsToShop(shopId)
-        .then(({ moved, failed }) =>
-          setGuestMove(failed > 0 ? { state: 'failed' } : { state: 'done', count: moved })
-        )
-        .catch(() => setGuestMove({ state: 'failed' }));
+        .then(({ moved, failed }) => {
+          refreshGuestInventory();
+          setGuestMove(failed > 0 ? { state: 'failed' } : { state: 'done', count: moved });
+        })
+        .catch(() => {
+          refreshGuestInventory();
+          setGuestMove({ state: 'failed' });
+        });
     },
-    []
+    [refreshGuestInventory]
   );
 
   useEffect(() => {
@@ -1458,13 +1508,25 @@ function DashboardInner() {
                 : t('dashboard.guestFailed')}
           </span>
           {guestMove.state === 'failed' ? (
-            <button
-              type="button"
-              onClick={() => runGuestMigration(shop.shopId)}
-              className="fx-focus rounded-[8px] border border-stone-400 px-3 py-1 font-semibold hover:bg-white"
-            >
-              {t('common.tryAgain')}
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => runGuestMigration(shop.shopId)}
+                className="fx-focus rounded-[8px] border border-stone-400 px-3 py-1 font-semibold hover:bg-white"
+              >
+                {t('common.tryAgain')}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  refreshGuestInventory();
+                  setGuestImportOpen(true);
+                }}
+                className="fx-focus rounded-[8px] border border-[var(--fx-ink)] bg-[var(--fx-cream-card)] px-3 py-1 font-semibold text-[var(--fx-ink)] hover:bg-white"
+              >
+                Review
+              </button>
+            </div>
           ) : guestMove.state === 'done' ? (
             <button
               type="button"
@@ -1498,6 +1560,18 @@ function DashboardInner() {
           });
         }}
       />
+      {storageMode === 'firebase' && signedInUid && (
+        <GuestImportModal
+          open={guestImportOpen}
+          destinationUid={signedInUid}
+          destinationEmail={firebaseUser?.email ?? null}
+          shop={shop}
+          inventory={guestInventory}
+          getCurrentUid={() => firebaseUser?.uid ?? null}
+          onInventoryChanged={refreshGuestInventory}
+          onClose={() => setGuestImportOpen(false)}
+        />
+      )}
     </>
   );
 }

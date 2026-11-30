@@ -14,7 +14,7 @@ import {
   FIXTURE_READY_DUE_TODAY,
   FIXTURE_REVISED_AWAITING_REVIEW,
   SHOP_FIXTURE,
-} from '@/test/dashboard-fixtures';
+} from '@/lib/dashboard-fixtures';
 import type { TicketRecord } from '@/lib/types';
 
 // A slightly richer shop than the test fixtures: two extra garments so the queue

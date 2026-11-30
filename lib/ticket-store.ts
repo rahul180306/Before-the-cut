@@ -25,9 +25,14 @@ import {
   formatTicketNumber,
   getShopTimezone,
   sanitizeAlterationFields,
+  validateAddRevisionAttempt,
   validateConfirmationAttempt,
+  validateMarkCompletedAttempt,
   validateTicketBundleForCloudImport,
+  resolveRestoreTargetStatus,
+  isCancellableTicketStatus,
   type AlterationFields,
+  type CancellableTicketStatus,
   type ConversationTurnRecord,
   type ShopProfile,
   type SupportedLanguage,
@@ -814,9 +819,7 @@ export async function addTicketRevision(
     const state = readPreviewState();
     const existing = state.tickets[ticketId];
     if (!existing) throw new Error('Ticket not found.');
-    if (existing.status === 'Completed') {
-      throw new Error('Completed tickets cannot accept new revisions.');
-    }
+    validateAddRevisionAttempt(existing);
 
     const nextRevNumber = existing.latestRevisionNumber + 1;
     const revisionId = `rev-${String(nextRevNumber).padStart(4, '0')}`;
@@ -913,9 +916,7 @@ export async function addTicketRevision(
         throw new Error('Ticket not found.');
       }
       const existing = ticketSnap.data() as TicketRecord;
-      if (existing.status === 'Completed') {
-        throw new Error('Completed tickets cannot accept new revisions.');
-      }
+      validateAddRevisionAttempt(existing);
 
       const nextRevNumber = existing.latestRevisionNumber + 1;
       const revisionId = `rev-${String(nextRevNumber).padStart(4, '0')}`;
@@ -1141,9 +1142,7 @@ export async function markTicketCompleted(
     const state = readPreviewState();
     const existing = state.tickets[ticketId];
     if (!existing) throw new Error('Ticket not found.');
-    if (existing.confirmedRevisionNumber !== existing.latestRevisionNumber) {
-      throw new Error('Confirm the latest instruction before marking this ticket completed.');
-    }
+    validateMarkCompletedAttempt(existing);
     const updated: TicketRecord = {
       ...existing,
       status: 'Completed',
@@ -1166,9 +1165,7 @@ export async function markTicketCompleted(
       const snap = await tx.get(ticketRef);
       if (!snap.exists()) throw new Error('Ticket not found.');
       const existing = snap.data() as TicketRecord;
-      if (existing.confirmedRevisionNumber !== existing.latestRevisionNumber) {
-        throw new Error('Confirm the latest instruction before marking this ticket completed.');
-      }
+      validateMarkCompletedAttempt(existing);
       const updated: TicketRecord = {
         ...existing,
         status: 'Completed',
@@ -1251,12 +1248,21 @@ export async function deleteTicket(
       getDocs(collection(services.db, 'shops', shopId, 'tickets', ticketId, 'turns')),
       getDocs(collection(services.db, 'shops', shopId, 'tickets', ticketId, 'assistantMessages')),
     ]);
-    const batch = writeBatch(services.db);
-    revSnap.forEach((d) => batch.delete(d.ref));
-    turnSnap.forEach((d) => batch.delete(d.ref));
-    chatSnap.forEach((d) => batch.delete(d.ref));
-    batch.delete(doc(services.db, 'shops', shopId, 'tickets', ticketId));
-    await batch.commit();
+    const refsToDelete = [
+      ...revSnap.docs.map((d) => d.ref),
+      ...turnSnap.docs.map((d) => d.ref),
+      ...chatSnap.docs.map((d) => d.ref),
+      doc(services.db, 'shops', shopId, 'tickets', ticketId),
+    ];
+    const MAX_BATCH_DELETES = 450;
+    for (let i = 0; i < refsToDelete.length; i += MAX_BATCH_DELETES) {
+      const chunk = refsToDelete.slice(i, i + MAX_BATCH_DELETES);
+      const batch = writeBatch(services.db);
+      for (const ref of chunk) {
+        batch.delete(ref);
+      }
+      await batch.commit();
+    }
     if (typeof window !== 'undefined' && window.localStorage) {
       try {
         window.localStorage.removeItem(`btc_luna_owner_chat_v1:${shopId}:${ticketId}`);
@@ -1386,6 +1392,9 @@ export function recordGuestTicketImported(
     },
   };
   writePreviewState(state);
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('btc:guest-inventory-changed'));
+  }
 }
 
 /**
@@ -1467,13 +1476,22 @@ export function buildRemappedCloudBundle(
     ? Math.max(0, Math.min(latestRevisionNumber, rawConfirmedRev))
     : 0;
 
+  const validPriorCancelStatus: CancellableTicketStatus | null =
+    t.status === 'Cancelled' &&
+    t.cancelledFromStatus &&
+    isCancellableTicketStatus(t.cancelledFromStatus)
+      ? t.cancelledFromStatus
+      : null;
+
   const baseStatus: TicketStatus =
-    t.status === 'Draft' ||
-    t.status === 'Awaiting confirmation' ||
-    t.status === 'Ready for work' ||
-    t.status === 'Completed'
-      ? t.status
-      : 'Draft';
+    t.status === 'Cancelled' && validPriorCancelStatus
+      ? 'Cancelled'
+      : t.status === 'Draft' ||
+          t.status === 'Awaiting confirmation' ||
+          t.status === 'Ready for work' ||
+          t.status === 'Completed'
+        ? t.status
+        : 'Draft';
 
   const status: TicketStatus =
     (baseStatus === 'Ready for work' || baseStatus === 'Completed') &&
@@ -1484,6 +1502,18 @@ export function buildRemappedCloudBundle(
     status === 'Ready for work' || status === 'Completed'
       ? latestRevisionNumber
       : clampedConfirmedRev;
+
+  const cancelledFromStatusForCloud: CancellableTicketStatus | undefined =
+    status === 'Cancelled' && validPriorCancelStatus
+      ? validPriorCancelStatus === 'Ready for work' &&
+        confirmedRevisionNumber !== latestRevisionNumber
+        ? 'Awaiting confirmation'
+        : validPriorCancelStatus
+      : undefined;
+  const cancelledAtForCloud =
+    status === 'Cancelled' ? clampText(t.cancelledAt, 64) || updatedAt : undefined;
+  const cancelReasonForCloud =
+    status === 'Cancelled' && t.cancelReason ? clampText(t.cancelReason, 240) : undefined;
 
   const cleanTicket: TicketRecord = {
     ticketId: cloudTicketId,
@@ -1507,6 +1537,9 @@ export function buildRemappedCloudBundle(
     pickupDeadline: clampText(t.pickupDeadline, 64),
     createdAt,
     updatedAt,
+    ...(cancelledAtForCloud ? { cancelledAt: cancelledAtForCloud } : {}),
+    ...(cancelledFromStatusForCloud ? { cancelledFromStatus: cancelledFromStatusForCloud } : {}),
+    ...(cancelReasonForCloud ? { cancelReason: cancelReasonForCloud } : {}),
   };
 
   if (cleanRevisions.length === 0) {
@@ -1572,6 +1605,20 @@ export function buildRemappedCloudBundle(
   };
 }
 
+const inFlightGuestImportByUid = new Map<string, Promise<unknown>>();
+
+async function withGuestImportLock<T>(uid: string, fn: () => Promise<T>): Promise<T> {
+  const existing = inFlightGuestImportByUid.get(uid);
+  const run = (existing ? existing.catch(() => undefined) : Promise.resolve()).then(fn);
+  const tracked = run.finally(() => {
+    if (inFlightGuestImportByUid.get(uid) === tracked) {
+      inFlightGuestImportByUid.delete(uid);
+    }
+  });
+  inFlightGuestImportByUid.set(uid, tracked);
+  return tracked;
+}
+
 /**
  * Copies eligible guest-created local tickets into the signed-in user's Firestore shop.
  * Uses deterministic per-UID cloud ticket IDs for idempotency/deduplication across retries,
@@ -1585,19 +1632,20 @@ export async function importGuestTicketsToCloud(
     throw new Error('A signed-in shop account is required to import guest tickets.');
   }
 
-  const services = getFirebaseServices();
-  if (!services) {
-    throw new Error('Firebase services are not configured.');
-  }
+  return withGuestImportLock(destinationUid, async () => {
+    const services = getFirebaseServices();
+    if (!services) {
+      throw new Error('Firebase services are not configured.');
+    }
 
-  const inventory = getGuestImportInventory(destinationUid);
-  const summary: GuestImportSummary = {
-    destinationUid,
-    imported: [],
-    alreadyImported: [],
-    failed: [],
-    excludedCount: inventory.excludedSamples.length,
-  };
+    const inventory = getGuestImportInventory(destinationUid);
+    const summary: GuestImportSummary = {
+      destinationUid,
+      imported: [],
+      alreadyImported: [],
+      failed: [],
+      excludedCount: inventory.excludedSamples.length,
+    };
 
   const requestedSet = input.sourceTicketIds ? new Set(input.sourceTicketIds) : null;
   if (requestedSet) {
@@ -1743,14 +1791,18 @@ export async function importGuestTicketsToCloud(
   }
 
   return summary;
+  });
 }
 
 /** Tickets the visitor created in Guest mode (the built-in sample and demo samples are excluded). */
-export function listGuestCreatedTickets(): TicketDetail[] {
+export function listGuestCreatedTickets(destinationUid?: string | null): TicketDetail[] {
   const state = readExistingPreviewStateWithoutSeeding();
   if (!state) return [];
+  const uidKey = destinationUid?.trim() || '';
+  const importedMap = uidKey ? (state.importedByUid?.[uidKey] ?? {}) : {};
   return Object.values(state.tickets)
     .filter((t) => classifyGuestTicketOrigin(state, t) === 'guest-created')
+    .filter((t) => !importedMap[t.ticketId])
     .map((ticket) => ({
       ticket,
       revisions: state.revisions[ticket.ticketId] ?? [],
@@ -1773,6 +1825,7 @@ function removeGuestTicket(ticketId: string): void {
     } catch {
       // Ignore storage access errors
     }
+    window.dispatchEvent(new CustomEvent('btc:guest-inventory-changed'));
   }
 }
 
@@ -1785,63 +1838,65 @@ function removeGuestTicket(ticketId: string): void {
 export async function migrateGuestTicketsToShop(
   shopId: string
 ): Promise<{ moved: number; failed: number }> {
-  const pending = listGuestCreatedTickets();
-  if (pending.length === 0) return { moved: 0, failed: 0 };
-  const services = getFirebaseServices();
-  if (!services) throw new Error('Firebase services are not configured.');
+  return withGuestImportLock(shopId, async () => {
+    const pending = listGuestCreatedTickets(shopId);
+    if (pending.length === 0) return { moved: 0, failed: 0 };
+    const services = getFirebaseServices();
+    if (!services) throw new Error('Firebase services are not configured.');
 
-  const currentUser = services.auth.currentUser;
-  if (!currentUser || currentUser.uid !== shopId) {
-    return { moved: 0, failed: pending.length };
-  }
-  await currentUser.getIdToken();
-
-  const db = services.db;
-  const shopRef = doc(db, 'shops', shopId);
-  let moved = 0;
-  let failed = 0;
-
-  const ordered = [...pending].sort((a, b) =>
-    (a.ticket.createdAt || '').localeCompare(b.ticket.createdAt || '')
-  );
-  for (const detail of ordered) {
-    const cloudTicketId = buildImportedCloudTicketId(shopId, detail.ticket.ticketId);
-    const ticketRef = doc(db, 'shops', shopId, 'tickets', cloudTicketId);
-    try {
-      await runTransaction(db, async (tx) => {
-        const existingSnap = await tx.get(ticketRef);
-        if (existingSnap.exists()) {
-          // Already migrated on a previous attempt before browser cleanup completed
-          return;
-        }
-        const shopSnap = await tx.get(shopRef);
-        if (!shopSnap.exists()) throw new Error('Shop profile not initialized.');
-        const shopData = shopSnap.data() as ShopProfile;
-        const seq = shopData.nextTicketSequence || 1;
-        const ticketNumber = formatTicketNumber(seq);
-        const next = buildRemappedCloudBundle(detail, shopId, cloudTicketId, ticketNumber);
-        const now = new Date().toISOString();
-        tx.update(shopRef, { nextTicketSequence: seq + 1, updatedAt: now });
-        tx.set(ticketRef, next.ticket);
-        for (const rev of next.revisions) {
-          tx.set(
-            doc(db, 'shops', shopId, 'tickets', cloudTicketId, 'revisions', rev.revisionId),
-            rev
-          );
-        }
-        for (const turn of next.turns) {
-          tx.set(
-            doc(db, 'shops', shopId, 'tickets', cloudTicketId, 'turns', turn.turnId),
-            turn
-          );
-        }
-      });
-      removeGuestTicket(detail.ticket.ticketId);
-      moved += 1;
-    } catch (err) {
-      console.error('Guest ticket migration failed', err);
-      failed += 1;
+    const currentUser = services.auth.currentUser;
+    if (!currentUser || currentUser.uid !== shopId) {
+      return { moved: 0, failed: pending.length };
     }
-  }
-  return { moved, failed };
+    await currentUser.getIdToken();
+
+    const db = services.db;
+    const shopRef = doc(db, 'shops', shopId);
+    let moved = 0;
+    let failed = 0;
+
+    const ordered = [...pending].sort((a, b) =>
+      (a.ticket.createdAt || '').localeCompare(b.ticket.createdAt || '')
+    );
+    for (const detail of ordered) {
+      const cloudTicketId = buildImportedCloudTicketId(shopId, detail.ticket.ticketId);
+      const ticketRef = doc(db, 'shops', shopId, 'tickets', cloudTicketId);
+      try {
+        await runTransaction(db, async (tx) => {
+          const existingSnap = await tx.get(ticketRef);
+          if (existingSnap.exists()) {
+            // Already migrated on a previous attempt before browser cleanup completed
+            return;
+          }
+          const shopSnap = await tx.get(shopRef);
+          if (!shopSnap.exists()) throw new Error('Shop profile not initialized.');
+          const shopData = shopSnap.data() as ShopProfile;
+          const seq = shopData.nextTicketSequence || 1;
+          const ticketNumber = formatTicketNumber(seq);
+          const next = buildRemappedCloudBundle(detail, shopId, cloudTicketId, ticketNumber);
+          const now = new Date().toISOString();
+          tx.update(shopRef, { nextTicketSequence: seq + 1, updatedAt: now });
+          tx.set(ticketRef, next.ticket);
+          for (const rev of next.revisions) {
+            tx.set(
+              doc(db, 'shops', shopId, 'tickets', cloudTicketId, 'revisions', rev.revisionId),
+              rev
+            );
+          }
+          for (const turn of next.turns) {
+            tx.set(
+              doc(db, 'shops', shopId, 'tickets', cloudTicketId, 'turns', turn.turnId),
+              turn
+            );
+          }
+        });
+        removeGuestTicket(detail.ticket.ticketId);
+        moved += 1;
+      } catch (err) {
+        console.error('Guest ticket migration failed', err);
+        failed += 1;
+      }
+    }
+    return { moved, failed };
+  });
 }

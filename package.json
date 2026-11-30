@@ -4,8 +4,8 @@
   "private": true,
   "scripts": {
     "dev": "next dev",
-    "build": "next build && node scripts/build-workbox-sw.mjs",
-    "start": "next start",
+    "build": "NODE_ENV=production next build && node scripts/build-workbox-sw.mjs",
+    "start": "next start -H 0.0.0.0 -p ${PORT:-3000}",
     "lint": "eslint .",
     "clean": "next clean",
     "diagnose:voice-fallback": "node scripts/diagnose-voice-fallback.ts"

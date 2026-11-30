@@ -11,7 +11,7 @@ import {
   type CorrectionFormValues,
   type TicketActionBusy,
 } from '@/components/TicketDetailClient';
-import { FIXTURE_REVISED_AWAITING_REVIEW, SHOP_FIXTURE } from '@/test/dashboard-fixtures';
+import { FIXTURE_REVISED_AWAITING_REVIEW, SHOP_FIXTURE } from '@/lib/dashboard-fixtures';
 import type { TicketDetail } from '@/lib/types';
 
 const T = FIXTURE_REVISED_AWAITING_REVIEW;

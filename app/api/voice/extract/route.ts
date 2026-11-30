@@ -1,5 +1,10 @@
 import { NextResponse } from 'next/server';
-import { ServerAuthError, verifyRequestAuth } from '@/lib/server-auth';
+import {
+  checkPerUidRateLimit,
+  ServerAuthError,
+  verifyRequestAuth,
+} from '@/lib/server-auth';
+import { resolveProxySafeErrorStatus } from '@/lib/assistant-engine';
 import { SarvamConfigError, SarvamUpstreamError } from '@/lib/sarvam-server';
 import {
   extractTicketDraftWithFallback,
@@ -10,13 +15,18 @@ import {
   isValidOwnerLanguage,
   isValidSttLanguageCode,
   validateTranscriptInput,
+  type SarvamSttLanguageCode,
 } from '@/lib/voice-intake';
 import type { SupportedLanguage } from '@/lib/types';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
-const NO_STORE_HEADERS = { 'Cache-Control': 'no-store' };
+const NO_STORE_HEADERS = {
+  'Cache-Control': 'no-store',
+  Vary: 'Authorization',
+  'X-BTC-API-Route': 'voice-extract',
+};
 
 interface ExtractRequestBody {
   transcript?: unknown;
@@ -50,7 +60,28 @@ function normalizeCapturedAt(raw: unknown): string {
 
 export async function POST(req: Request) {
   try {
-    await verifyRequestAuth(req);
+    const session = await verifyRequestAuth(req);
+    const rate = checkPerUidRateLimit({
+      scope: 'voice-extract',
+      uid: session.uid,
+      maxRequests: 30,
+      windowMs: 60_000,
+    });
+    if (rate.limited) {
+      return NextResponse.json(
+        {
+          error: 'Voice ticket extraction is temporarily busy for this account. Please wait a moment and try again.',
+          code: 'RATE_LIMITED',
+        },
+        {
+          status: 429,
+          headers: {
+            ...NO_STORE_HEADERS,
+            'Retry-After': String(rate.retryAfterSeconds),
+          },
+        }
+      );
+    }
 
     let body: ExtractRequestBody;
     try {
@@ -70,17 +101,45 @@ export async function POST(req: Request) {
       );
     }
 
-    const rawSpokenCode =
-      typeof body?.spokenLanguageCode === 'string' && body.spokenLanguageCode.trim()
-        ? body.spokenLanguageCode.trim()
-        : 'unknown';
-    const spokenLanguageCode = isValidSttLanguageCode(rawSpokenCode)
-      ? rawSpokenCode
-      : 'unknown';
+    let spokenLanguageCode: SarvamSttLanguageCode = 'unknown';
+    if (body?.spokenLanguageCode !== undefined && body?.spokenLanguageCode !== null) {
+      if (typeof body.spokenLanguageCode !== 'string') {
+        return NextResponse.json(
+          { error: 'Selected spoken language is not supported.', code: 'INVALID_INPUT' },
+          { status: 400, headers: NO_STORE_HEADERS }
+        );
+      }
+      const trimmedSpoken = body.spokenLanguageCode.trim();
+      if (trimmedSpoken) {
+        if (!isValidSttLanguageCode(trimmedSpoken)) {
+          return NextResponse.json(
+            { error: 'Selected spoken language is not supported.', code: 'INVALID_INPUT' },
+            { status: 400, headers: NO_STORE_HEADERS }
+          );
+        }
+        spokenLanguageCode = trimmedSpoken;
+      }
+    }
 
-    const ownerLanguage: SupportedLanguage = isValidOwnerLanguage(body?.ownerLanguage)
-      ? body.ownerLanguage
-      : 'en';
+    let ownerLanguage: SupportedLanguage = 'en';
+    if (body?.ownerLanguage !== undefined && body?.ownerLanguage !== null) {
+      if (typeof body.ownerLanguage !== 'string') {
+        return NextResponse.json(
+          { error: 'Unsupported owner language. Choose English (en) or Tamil (ta).', code: 'INVALID_INPUT' },
+          { status: 400, headers: NO_STORE_HEADERS }
+        );
+      }
+      const trimmedOwner = body.ownerLanguage.trim();
+      if (trimmedOwner) {
+        if (!isValidOwnerLanguage(trimmedOwner)) {
+          return NextResponse.json(
+            { error: 'Unsupported owner language. Choose English (en) or Tamil (ta).', code: 'INVALID_INPUT' },
+            { status: 400, headers: NO_STORE_HEADERS }
+          );
+        }
+        ownerLanguage = trimmedOwner;
+      }
+    }
 
     const timezone = normalizeTimezone(body?.timezone);
     const capturedAt = normalizeCapturedAt(body?.capturedAt);
@@ -98,19 +157,19 @@ export async function POST(req: Request) {
     if (err instanceof ServerAuthError) {
       return NextResponse.json(
         { error: err.message, code: 'AUTH_REQUIRED' },
-        { status: err.status, headers: NO_STORE_HEADERS }
+        { status: resolveProxySafeErrorStatus(err.status), headers: NO_STORE_HEADERS }
       );
     }
     if (err instanceof VoiceExtractConfigError || err instanceof SarvamConfigError) {
       return NextResponse.json(
         { error: err.message, code: 'VOICE_NOT_CONFIGURED' },
-        { status: err.status, headers: NO_STORE_HEADERS }
+        { status: resolveProxySafeErrorStatus(err.status), headers: NO_STORE_HEADERS }
       );
     }
     if (err instanceof VoiceExtractUpstreamError || err instanceof SarvamUpstreamError) {
       return NextResponse.json(
         { error: err.message, code: err.code },
-        { status: err.status, headers: NO_STORE_HEADERS }
+        { status: resolveProxySafeErrorStatus(err.status), headers: NO_STORE_HEADERS }
       );
     }
     return NextResponse.json(

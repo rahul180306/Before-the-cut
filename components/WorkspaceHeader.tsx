@@ -108,6 +108,16 @@ export function WorkspaceHeader() {
     };
   }, [menuOpen, editOpen]);
 
+  useEffect(() => {
+    if (typeof window === 'undefined' || !signedInUid) return;
+    const syncInventoryCount = () => {
+      const inv = getGuestImportInventory(signedInUid);
+      setPendingGuestImportCount(inv.eligible.length);
+    };
+    window.addEventListener('btc:guest-inventory-changed', syncInventoryCount);
+    return () => window.removeEventListener('btc:guest-inventory-changed', syncInventoryCount);
+  }, [signedInUid]);
+
   const openEditModal = () => {
     setShopNameInput(shop?.shopName || '');
     setOwnerNameInput(shop?.ownerName || '');

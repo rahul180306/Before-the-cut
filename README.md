@@ -46,7 +46,7 @@ Firebase web client configuration is loaded from `firebase-applet-config.json`.
 
 ## Local Development
 
-Requirements: **Node.js 22+** (or **Bun 1.2+** with `bun install --frozen-lockfile`).
+Requirements: **Node.js 24+** (or **Bun 1.4.4+** with `bun install --frozen-lockfile`).
 
 ```bash
 npm install
@@ -58,7 +58,7 @@ Open `http://localhost:3000`.
 ### Tests, Type Checking, and Linting
 
 ```bash
-# Run all unit & regression test suites (Node 22 native test runner)
+# Run all unit & regression test suites (Node 22+ native test runner)
 node --test i18n.test.ts assistant.test.ts firestore.rules.test.ts offline-workbox.test.ts dashboard.test.ts voice-intake.test.ts routing.test.ts ticket-lifecycle.test.ts guest-migration.test.ts guest-mode.test.ts
 
 # TypeScript check
@@ -81,7 +81,7 @@ npm run start
 
 ## Running with Docker (One-Command Startup)
 
-Start the entire app on port `3000` with a single command using `docker-compose.yml`:
+Start the entire app on port `3000` with a single command using `docker-compose.yml` (`node:24-alpine` runtime with `bun install --frozen-lockfile` using `bun.lock`):
 
 ```bash
 docker compose up --build
@@ -112,8 +112,8 @@ APP_URL="http://localhost:3000"
 
 - **Zero API keys required for**: Marketing landing page (`/`), Guest Demo workspace (`/dashboard`, `/tickets/new` typed/manual intake, `/tickets/[ticketId]`), Google Sign-In & Firestore live sync (`firebase-applet-config.json`), 7-language UI switcher, Workbox offline queue (`/offline-dashboard`), and offline PDF export.
 - **When optional provider keys are omitted**:
-  - Without `GEMINI_API_KEY`, `SARVAM_API_KEY`, and `GROQ_API_KEY`: `/api/voice/transcribe` and `/api/voice/live-token` return a sanitized configuration notice instructing the user to use **Type instead** or manual ticket fields.
-  - Without `EXPLABS_API_KEY` and `SARVAM_API_KEY`: `/api/voice/extract` falls back to deterministic local regex/rule extraction so typed turns still populate ticket fields; `/api/assistant/ask` returns a clear provider configuration notice.
+  - Without `GEMINI_API_KEY`, `SARVAM_API_KEY`, and `GROQ_API_KEY`: `/api/voice/transcribe` and `/api/voice/live-token` return a sanitized `503` configuration notice instructing the user to use **Type instead** or manual ticket fields.
+  - Without `EXPLABS_API_KEY` and `SARVAM_API_KEY`: `/api/voice/extract` returns a sanitized `503 VOICE_NOT_CONFIGURED` notice while the client preserves the customer transcript (and applies deterministic client-side measurement/phrase checks during manual review); `/api/assistant/ask` returns a clear provider configuration notice.
 
 ### Direct Docker CLI Alternative
 

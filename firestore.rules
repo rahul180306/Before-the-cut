@@ -28,7 +28,16 @@ service cloud.firestore {
         status == 'Draft' ||
         status == 'Awaiting confirmation' ||
         status == 'Ready for work' ||
-        status == 'Completed'
+        status == 'Completed' ||
+        status == 'Cancelled'
+      );
+    }
+
+    function isValidCancellableStatus(status) {
+      return status is string && (
+        status == 'Draft' ||
+        status == 'Awaiting confirmation' ||
+        status == 'Ready for work'
       );
     }
 
@@ -117,7 +126,14 @@ service cloud.firestore {
           'instructionAt',
           'pickupDeadline',
           'createdAt',
-          'updatedAt'
+          'updatedAt',
+          'completedAt',
+          'reopenedAt',
+          'cancelledAt',
+          'cancelReason',
+          'cancelledFromStatus',
+          'restoredAt',
+          'importedFromGuestId'
         ])
         && data.ticketId == ticketId
         && data.shopId == shopId
@@ -135,8 +151,16 @@ service cloud.firestore {
         && data.latestRevisionNumber is int && data.latestRevisionNumber >= 1 && data.latestRevisionNumber <= 1000
         && data.confirmedRevisionNumber is int && data.confirmedRevisionNumber >= 0 && data.confirmedRevisionNumber <= data.latestRevisionNumber
         && ((data.status != 'Ready for work' && data.status != 'Completed') || data.confirmedRevisionNumber == data.latestRevisionNumber)
+        && (data.status != 'Cancelled' || ('cancelledAt' in data && 'cancelledFromStatus' in data && isValidCancellableStatus(data.cancelledFromStatus)))
         && data.instructionAt is string && data.instructionAt.size() >= 1 && data.instructionAt.size() <= 64
         && (!('pickupDeadline' in data) || (data.pickupDeadline is string && data.pickupDeadline.size() <= 64))
+        && (!('completedAt' in data) || (data.completedAt is string && data.completedAt.size() <= 64))
+        && (!('reopenedAt' in data) || (data.reopenedAt is string && data.reopenedAt.size() <= 64))
+        && (!('cancelledAt' in data) || (data.cancelledAt is string && data.cancelledAt.size() <= 64))
+        && (!('cancelReason' in data) || (data.cancelReason is string && data.cancelReason.size() <= 240))
+        && (!('cancelledFromStatus' in data) || isValidCancellableStatus(data.cancelledFromStatus))
+        && (!('restoredAt' in data) || (data.restoredAt is string && data.restoredAt.size() <= 64))
+        && (!('importedFromGuestId' in data) || (data.importedFromGuestId is string && data.importedFromGuestId.size() <= 128))
         && data.createdAt is string && data.createdAt.size() <= 64
         && data.updatedAt is string && data.updatedAt.size() <= 64;
     }
@@ -308,18 +332,20 @@ service cloud.firestore {
           && request.resource.data.ticketNumber == resource.data.ticketNumber
           && request.resource.data.createdAt == resource.data.createdAt
           && (
-            // Action 1: Save a new correction revision (atomically invalidates prior approval)
+            // Action 1: Save a new correction revision (atomically invalidates prior approval; forbidden on Completed/Cancelled)
             (
               resource.data.status != 'Completed'
+              && resource.data.status != 'Cancelled'
               && request.resource.data.latestRevisionNumber == resource.data.latestRevisionNumber + 1
               && request.resource.data.status == 'Awaiting confirmation'
               && request.resource.data.confirmedRevisionNumber == 0
               && request.resource.data.latestConfirmedInstruction == ''
             )
             ||
-            // Action 2: Confirm the exact latest revision (rejects stale confirmations)
+            // Action 2: Confirm the exact latest revision (rejects stale confirmations; forbidden on Completed/Cancelled)
             (
               resource.data.status != 'Completed'
+              && resource.data.status != 'Cancelled'
               && request.resource.data.latestRevisionNumber == resource.data.latestRevisionNumber
               && request.resource.data.status == 'Ready for work'
               && request.resource.data.confirmedRevisionNumber == resource.data.latestRevisionNumber
@@ -337,6 +363,25 @@ service cloud.firestore {
             (
               resource.data.status == 'Completed'
               && request.resource.data.status == 'Ready for work'
+              && request.resource.data.latestRevisionNumber == resource.data.latestRevisionNumber
+              && request.resource.data.confirmedRevisionNumber == resource.data.confirmedRevisionNumber
+            )
+            ||
+            // Action 5: Cancel a Draft, Awaiting confirmation, or Ready for work ticket
+            (
+              isValidCancellableStatus(resource.data.status)
+              && request.resource.data.status == 'Cancelled'
+              && request.resource.data.cancelledFromStatus == resource.data.status
+              && request.resource.data.latestRevisionNumber == resource.data.latestRevisionNumber
+              && request.resource.data.confirmedRevisionNumber == resource.data.confirmedRevisionNumber
+            )
+            ||
+            // Action 6: Restore a Cancelled ticket back to its prior valid workflow status
+            (
+              resource.data.status == 'Cancelled'
+              && 'cancelledFromStatus' in resource.data
+              && isValidCancellableStatus(resource.data.cancelledFromStatus)
+              && request.resource.data.status == resource.data.cancelledFromStatus
               && request.resource.data.latestRevisionNumber == resource.data.latestRevisionNumber
               && request.resource.data.confirmedRevisionNumber == resource.data.confirmedRevisionNumber
             )

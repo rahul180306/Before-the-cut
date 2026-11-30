@@ -607,7 +607,7 @@ export function TicketDetailView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
-          {ticket.status !== 'Completed' && (
+          {ticket.status !== 'Completed' && ticket.status !== 'Cancelled' && (
             <button
               type="button"
               disabled={isOfflineReadOnly}
@@ -623,7 +623,7 @@ export function TicketDetailView({
             </button>
           )}
 
-          {!isConfirmedAtViewed && ticket.status !== 'Completed' && (
+          {!isConfirmedAtViewed && ticket.status !== 'Completed' && ticket.status !== 'Cancelled' && (
             <button
               type="button"
               disabled={mutationsDisabled}
@@ -817,7 +817,7 @@ export function TicketDetailView({
       )}
 
       {/* Inline Correction Form */}
-      {correcting && ticket.status !== 'Completed' && (
+      {correcting && ticket.status !== 'Completed' && ticket.status !== 'Cancelled' && (
         <section
           aria-labelledby="correction-form-heading"
           className="rounded-[14px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-cream-card)] p-5 sm:p-7 fx-editorial-shadow"
