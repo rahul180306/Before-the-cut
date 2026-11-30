@@ -5,6 +5,7 @@ import { MotionConfig, motion } from 'motion/react';
 import {
   AlertTriangle,
   ArrowRight,
+  FileDown,
   RotateCcw,
   Scissors,
   Trash2,
@@ -62,6 +63,7 @@ import {
   subscribeOfflineSessionWipe,
   type OfflineQueueSnapshot,
 } from '@/lib/offline-queue-db';
+import { downloadOfflineQueuePdf } from '@/lib/offline-pdf-export';
 import {
   type ShopProfile,
   type TicketRecord,
@@ -298,9 +300,40 @@ export function DashboardView({
 
   const isOfflineReadOnly = isCloudMode && !isOnline;
   const showOfflineSnapshotFallback =
-    isOfflineReadOnly && !hasTickets && Boolean(offlineSnapshot && offlineSnapshot.tickets.length > 0);
+    isOfflineReadOnly && !hasTickets && Boolean(offlineSnapshot);
   const showOfflineUnavailable =
-    isOfflineReadOnly && !hasTickets && (!offlineSnapshot || offlineSnapshot.tickets.length === 0);
+    isOfflineReadOnly && !hasTickets && !offlineSnapshot;
+
+  const [exportingOfflinePdf, setExportingOfflinePdf] = useState(false);
+  const [offlinePdfFeedback, setOfflinePdfFeedback] = useState<{
+    kind: 'success' | 'error';
+    message: string;
+  } | null>(null);
+
+  const handleExportOfflinePdf = async () => {
+    if (!offlineSnapshot || exportingOfflinePdf) return;
+    setExportingOfflinePdf(true);
+    setOfflinePdfFeedback(null);
+    try {
+      const syncedTimeLabel = formatLocaleTime(offlineSnapshot.syncedAt, locale, shop.timezone);
+      const result = await downloadOfflineQueuePdf(offlineSnapshot, {
+        locale,
+        staleDataNotice: t('offline.exportPdfStaleNote', { time: syncedTimeLabel }),
+        privacyNotice: t('offline.exportPdfPrivacyNote'),
+      });
+      setOfflinePdfFeedback({
+        kind: 'success',
+        message: t('offline.exportPdfSuccess', { fileName: result.fileName }),
+      });
+    } catch {
+      setOfflinePdfFeedback({
+        kind: 'error',
+        message: t('offline.exportPdfError'),
+      });
+    } finally {
+      setExportingOfflinePdf(false);
+    }
+  };
 
   const garmentChips = Array.from(
     new Set(
@@ -350,14 +383,49 @@ export function DashboardView({
                 </p>
               </div>
             </div>
-            <button
-              type="button"
-              onClick={onRetryLoad}
-              className="fx-focus inline-flex min-h-[38px] shrink-0 items-center gap-1.5 rounded-[7px] border border-[var(--fx-ink)] bg-[var(--fx-cream-card)] px-3 py-1.5 text-xs font-bold text-[var(--fx-ink)] hover:bg-white"
-            >
-              <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>{t('offline.reconnecting')}</span>
-            </button>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {offlineSnapshot && (
+                <button
+                  type="button"
+                  onClick={handleExportOfflinePdf}
+                  disabled={exportingOfflinePdf}
+                  aria-busy={exportingOfflinePdf}
+                  aria-label={t('offline.exportPdf')}
+                  data-testid="offline-export-pdf-btn"
+                  className="fx-focus inline-flex min-h-[38px] shrink-0 items-center gap-1.5 rounded-[7px] border border-[var(--fx-ink)] bg-[var(--fx-cream-card)] px-3 py-1.5 text-xs font-bold text-[var(--fx-ink)] hover:bg-white disabled:opacity-60"
+                >
+                  <FileDown className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>
+                    {exportingOfflinePdf ? t('offline.exportingPdf') : t('offline.exportPdf')}
+                  </span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onRetryLoad}
+                className="fx-focus inline-flex min-h-[38px] shrink-0 items-center gap-1.5 rounded-[7px] border border-[var(--fx-ink)] bg-[var(--fx-cream-card)] px-3 py-1.5 text-xs font-bold text-[var(--fx-ink)] hover:bg-white"
+              >
+                <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{t('offline.reconnecting')}</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {isOfflineReadOnly && offlinePdfFeedback && (
+          <div
+            role={offlinePdfFeedback.kind === 'error' ? 'alert' : 'status'}
+            aria-live="polite"
+            className={`mb-5 rounded-[10px] border px-4 py-3 text-xs font-semibold ${
+              offlinePdfFeedback.kind === 'error'
+                ? 'border-red-900/40 bg-[#FFF5F4] text-[#6E1E19]'
+                : 'border-[var(--fx-ink)]/30 bg-[var(--fx-cream-card)] text-[var(--fx-ink)]'
+            }`}
+          >
+            <p>{offlinePdfFeedback.message}</p>
+            <p className="mt-1 font-normal text-[var(--fx-ink-muted)]">
+              {t('offline.exportPdfPrivacyNote')}
+            </p>
           </div>
         )}
 
@@ -478,6 +546,11 @@ export function DashboardView({
         {/* Offline minimal read-only snapshot fallback (trusted-device opt-in only) */}
         {showOfflineSnapshotFallback && offlineSnapshot && (
           <section aria-label={t('offline.shellHeading')} className="mt-7 space-y-3">
+            {offlineSnapshot.tickets.length === 0 ? (
+              <div className="rounded-[12px] border border-[var(--fx-ink-line)] bg-[var(--fx-cream-card)] p-6 text-sm text-[var(--fx-ink-muted)]">
+                {t('dashboard.emptyTitle')}
+              </div>
+            ) : (
             <div className="rounded-[12px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-cream-card)] overflow-hidden fx-editorial-shadow-sm">
               <ul className="divide-y divide-[var(--fx-ink-line)]">
                 {offlineSnapshot.tickets.map((item) => (
@@ -519,6 +592,7 @@ export function DashboardView({
                 ))}
               </ul>
             </div>
+            )}
           </section>
         )}
 

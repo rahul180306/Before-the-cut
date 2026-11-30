@@ -48,24 +48,25 @@ const SAMPLES = [
 export function TicketPreviewStrip({ recording, transcribing, demo }: { recording: boolean; transcribing: boolean; demo: boolean }) {
   const reduce = useReducedMotion();
   const [idx, setIdx] = useState(0);
-  const [chars, setChars] = useState(reduce ? SAMPLES[0]!.length : 0);
+  const [chars, setChars] = useState(0);
   const line = recording ? 'Listening… words will be stitched onto the ticket' : transcribing ? 'Turning voice into ticket text…' : demo ? (SAMPLES[idx] ?? '') : 'Next clip will be added to this ticket';
 
   useEffect(() => {
-    if (recording || transcribing || !demo) return;
-    if (reduce) { setChars((SAMPLES[idx] ?? '').length); return; }
-    setChars(0);
+    if (recording || transcribing || !demo || reduce) return;
     let n = 0;
     const type = setInterval(() => {
       n += 1;
       setChars(n);
       if (n >= (SAMPLES[idx] ?? '').length) clearInterval(type);
     }, 55);
-    const next = setTimeout(() => setIdx((i) => (i + 1) % SAMPLES.length), 5200);
+    const next = setTimeout(() => {
+      setChars(0);
+      setIdx((i) => (i + 1) % SAMPLES.length);
+    }, 5200);
     return () => { clearInterval(type); clearTimeout(next); };
   }, [idx, recording, transcribing, demo, reduce]);
 
-  const shown = recording || transcribing || !demo ? line : line.slice(0, chars);
+  const shown = recording || transcribing || !demo || reduce ? line : line.slice(0, chars);
   return (
     <div
       aria-hidden="true"

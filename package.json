@@ -7,7 +7,8 @@
     "build": "next build && node scripts/build-workbox-sw.mjs",
     "start": "next start",
     "lint": "eslint .",
-    "clean": "next clean"
+    "clean": "next clean",
+    "diagnose:voice-fallback": "node scripts/diagnose-voice-fallback.ts"
   },
   "dependencies": {
     "@firebase/eslint-plugin-security-rules": "^0.0.2",

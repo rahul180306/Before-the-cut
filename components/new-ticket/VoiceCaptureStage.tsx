@@ -11,6 +11,7 @@ import {
   Mic,
   MicOff,
   Pencil,
+  Radio,
   RotateCcw,
   Square,
   Trash2,
@@ -18,6 +19,7 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
+import type { GeminiLiveConnectionState } from '@/lib/gemini-live-client';
 import { formatShopTimestamp, type SupportedLanguage } from '@/lib/types';
 import {
   formatSpeakerLabel,
@@ -93,6 +95,13 @@ export interface VoiceCaptureStageProps {
   onSwitchToManual: () => void;
   onGoToReview: () => void;
   onRetryLastSync: () => void;
+  liveState?: GeminiLiveConnectionState;
+  liveUserPartial?: string;
+  liveModelMessage?: string;
+  liveModelSpeaking?: boolean;
+  onStartLive?: () => void;
+  onStopLive?: () => void;
+  onInterruptLivePlayback?: () => void;
 }
 
 function formatElapsed(seconds: number): string {
@@ -136,6 +145,13 @@ export function VoiceCaptureStage({
   onSwitchToManual,
   onGoToReview,
   onRetryLastSync,
+  liveState = 'idle',
+  liveUserPartial = '',
+  liveModelMessage = '',
+  liveModelSpeaking = false,
+  onStartLive,
+  onStopLive,
+  onInterruptLivePlayback,
 }: VoiceCaptureStageProps) {
   const [composerOpen, setComposerOpen] = useState(false);
   const [composerText, setComposerText] = useState('');
@@ -202,6 +218,10 @@ export function VoiceCaptureStage({
 
   const isRecording = recordingState === 'recording';
   const isTranscribing = recordingState === 'transcribing';
+  const isLiveConnecting = liveState === 'connecting';
+  const isLiveActive = liveState === 'live';
+  const isLiveStopping = liveState === 'stopping';
+  const isLiveBusy = liveState !== 'idle';
   const hasTurns = turns.length > 0;
   const exceedsLimit = combinedTranscriptLength > MAX_TRANSCRIPT_CHARS;
 
@@ -257,19 +277,25 @@ export function VoiceCaptureStage({
 
   const statusLabel = isGuest
     ? 'Guest demo · Voice requires sign-in'
-    : isRecording
-      ? `Recording · ${formatSpeakerLabel(speaker)}`
-      : isTranscribing
-        ? 'Transcribing clip…'
-        : draftSyncStatus === 'checking'
-          ? 'Checking latest turns…'
-          : effectiveMicMessage
-            ? micIssue?.kind === 'embedded-frame'
-              ? 'Mic blocked by preview frame'
-              : 'Microphone unavailable'
-            : voiceErrorKind === 'not-configured'
-              ? 'Server voice setup needed'
-              : `Ready · ${formatSpeakerLabel(speaker)}`;
+    : isLiveConnecting
+      ? 'Connecting live dialogue…'
+      : isLiveStopping
+        ? 'Stopping live dialogue…'
+        : isLiveActive
+          ? `Live dialogue · ${formatSpeakerLabel(speaker)}`
+          : isRecording
+            ? `Recording · ${formatSpeakerLabel(speaker)}`
+            : isTranscribing
+              ? 'Transcribing clip…'
+              : draftSyncStatus === 'checking'
+                ? 'Checking latest turns…'
+                : effectiveMicMessage
+                  ? micIssue?.kind === 'embedded-frame'
+                    ? 'Mic blocked by preview frame'
+                    : 'Microphone unavailable'
+                  : voiceErrorKind === 'not-configured'
+                    ? 'Server voice setup needed'
+                    : `Ready · ${formatSpeakerLabel(speaker)}`;
 
   const renderSpeakerAndLanguage = (compact = false) => (
     <div
@@ -288,7 +314,7 @@ export function VoiceCaptureStage({
             <button
               key={option}
               type="button"
-              disabled={isRecording || isTranscribing}
+              disabled={isRecording || isTranscribing || isLiveConnecting || isLiveStopping}
               aria-pressed={active}
               onClick={() => onSpeakerChange(option)}
               className={`fx-focus relative inline-flex min-h-[38px] items-center gap-1.5 rounded-[4px] rounded-l-[12px] border-[1.5px] border-[var(--fx-ink)] py-1.5 pl-5 pr-3 text-xs sm:text-sm font-bold transition-all duration-200 disabled:opacity-60 ${
@@ -324,7 +350,7 @@ export function VoiceCaptureStage({
         <select
           id="voice-spoken-language"
           value={spokenLanguageCode}
-          disabled={isRecording || isTranscribing}
+          disabled={isRecording || isTranscribing || isLiveBusy}
           onChange={(e) =>
             onSpokenLanguageCodeChange(e.target.value as SarvamSttLanguageCode)
           }
@@ -344,7 +370,7 @@ export function VoiceCaptureStage({
             <select
               id="voice-stt-provider"
               value={sttProvider}
-              disabled={isRecording || isTranscribing}
+              disabled={isRecording || isTranscribing || isLiveBusy}
               onChange={(e) => onSttProviderChange(e.target.value as VoiceSttEngineChoice)}
               title="Speech recognition provider"
               className="fx-focus min-h-[42px] rounded-[8px] border border-[var(--fx-ink)]/35 bg-[var(--fx-cream-card)] px-2 py-1.5 text-xs font-semibold text-[var(--fx-ink)] hover:border-[var(--fx-ink)] disabled:opacity-60"
@@ -369,21 +395,21 @@ export function VoiceCaptureStage({
         role="status"
         aria-live="polite"
         className={`inline-flex items-center gap-2 rounded-[8px] border px-3 py-1.5 text-xs sm:text-sm font-bold ${
-          isRecording
+          isRecording || isLiveActive
             ? 'border-red-700 bg-red-50 text-red-950'
-            : isTranscribing || draftSyncStatus === 'checking'
+            : isTranscribing || isLiveConnecting || isLiveStopping || draftSyncStatus === 'checking'
               ? 'border-[var(--fx-ink)]/30 bg-[var(--fx-lilac)]/55 text-[var(--fx-lilac-ink)]'
               : micUnavailableReason
                 ? 'border-amber-700 bg-amber-50 text-amber-950'
                 : 'border-[var(--fx-ink-line)] bg-[var(--fx-cream-card)] text-[var(--fx-ink)]'
         }`}
       >
-        {isRecording ? (
+        {isRecording || isLiveActive ? (
           <span
             className="h-2.5 w-2.5 rounded-full bg-red-700 motion-safe:animate-pulse"
             aria-hidden="true"
           />
-        ) : isTranscribing || draftSyncStatus === 'checking' ? (
+        ) : isTranscribing || isLiveConnecting || isLiveStopping || draftSyncStatus === 'checking' ? (
           <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
         ) : micUnavailableReason ? (
           <MicOff className="h-3.5 w-3.5" aria-hidden="true" />
@@ -393,24 +419,63 @@ export function VoiceCaptureStage({
         <span>{statusLabel}</span>
       </div>
 
-      {/* Oversized readable timer */}
-      <div className="space-y-1">
-        <p className="text-[48px] sm:text-[64px] font-extrabold tracking-[-0.04em] leading-none tabular-nums text-[var(--fx-ink)]">
-          {formatElapsed(elapsedSeconds)}
-        </p>
-        <ClipTape elapsed={elapsedSeconds} max={MAX_RECORDING_SECONDS} recording={isRecording} />
-        <p className="text-xs font-semibold tabular-nums text-[var(--fx-ink-muted)]">
-          / {formatElapsed(MAX_RECORDING_SECONDS)} max per clip · labeled as{' '}
-          <span className="font-bold text-[var(--fx-ink)]">
-            {formatSpeakerLabel(speaker)}
-          </span>
-        </p>
-      </div>
+      {/* Oversized readable timer or live dialogue status */}
+      {isLiveBusy ? (
+        <div className="w-full rounded-[10px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-cream-card)] p-3.5 text-left space-y-2 fx-editorial-shadow-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 text-xs font-extrabold uppercase tracking-[0.06em] text-[var(--fx-ink)]">
+              <Radio className="h-3.5 w-3.5 text-red-700" aria-hidden="true" />
+              <span>Gemini 3.8 Live · Two-way counter dialogue</span>
+            </span>
+            {liveModelSpeaking && onInterruptLivePlayback && (
+              <button
+                type="button"
+                onClick={onInterruptLivePlayback}
+                className="fx-focus inline-flex min-h-[30px] items-center gap-1 rounded-[6px] border border-[var(--fx-ink)] bg-[var(--fx-gold)] px-2.5 py-0.5 text-[11px] font-bold text-[var(--fx-ink)] hover:bg-[var(--fx-gold)]/85"
+              >
+                <VolumeX className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Stop audio</span>
+              </button>
+            )}
+          </div>
+          {liveUserPartial ? (
+            <p className="text-xs sm:text-sm font-semibold text-[var(--fx-ink)] break-words">
+              <span className="font-extrabold">Hearing ({formatSpeakerLabel(speaker)}): </span>
+              {liveUserPartial}
+            </p>
+          ) : (
+            <p className="text-xs text-[var(--fx-ink-muted)]">
+              {isLiveConnecting
+                ? 'Allow microphone and wait for ready tone…'
+                : 'Speak naturally. Tap Customer or Shopkeeper above anytime to switch speakers.'}
+            </p>
+          )}
+          {liveModelMessage && (
+            <p className="border-t border-[var(--fx-ink-line)] pt-2 text-xs sm:text-sm font-medium text-[var(--fx-lilac-ink)] break-words">
+              <span className="font-extrabold">Counter assistant: </span>
+              {liveModelMessage}
+            </p>
+          )}
+        </div>
+      ) : (
+        <div className="space-y-1">
+          <p className="text-[48px] sm:text-[64px] font-extrabold tracking-[-0.04em] leading-none tabular-nums text-[var(--fx-ink)]">
+            {formatElapsed(elapsedSeconds)}
+          </p>
+          <ClipTape elapsed={elapsedSeconds} max={MAX_RECORDING_SECONDS} recording={isRecording} />
+          <p className="text-xs font-semibold tabular-nums text-[var(--fx-ink-muted)]">
+            / {formatElapsed(MAX_RECORDING_SECONDS)} max per clip · labeled as{' '}
+            <span className="font-bold text-[var(--fx-ink)]">
+              {formatSpeakerLabel(speaker)}
+            </span>
+          </p>
+        </div>
+      )}
 
       {/* Single live waveform */}
       <div className="w-full py-1">
-        <AudioWaveform stream={activeStream} isRecording={isRecording} />
-        <TicketPreviewStrip recording={isRecording} transcribing={isTranscribing} demo={isGuest || !hasTurns} />
+        <AudioWaveform stream={activeStream} isRecording={isRecording || isLiveActive} />
+        <TicketPreviewStrip recording={isRecording || isLiveActive} transcribing={isTranscribing || isLiveConnecting} demo={isGuest || !hasTurns} />
       </div>
 
       {/* Guest demo notice or Mic unavailable state */}
@@ -490,9 +555,21 @@ export function VoiceCaptureStage({
           </div>
         </div>
       ) : (
-        <p className="max-w-lg text-xs leading-relaxed text-[var(--fx-ink-muted)]">
-          Ask the customer for permission before recording. Audio may be transcribed with Sarvam, Gemini 3.5 Transcribe, or Groq and is never stored.
-        </p>
+        <div className="flex flex-col items-center gap-2.5">
+          <p className="max-w-lg text-xs leading-relaxed text-[var(--fx-ink-muted)]">
+            Ask the customer for permission before recording. Audio may be transcribed with Sarvam, Gemini 3.5 Transcribe, or Groq (or opt-in Gemini 3.8 Live dialogue) and is never stored.
+          </p>
+          {!isRecording && !isTranscribing && !isLiveBusy && onStartLive && (
+            <button
+              type="button"
+              onClick={onStartLive}
+              className="fx-focus inline-flex min-h-[40px] items-center gap-2 rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-cream-card)] px-3.5 py-1.5 text-xs sm:text-sm font-bold text-[var(--fx-ink)] transition-all duration-150 hover:-translate-y-0.5 hover:bg-[var(--fx-lilac)]/40 hover:shadow-[2px_2px_0_0_var(--fx-ink)]"
+            >
+              <Radio className="h-4 w-4 text-red-700" aria-hidden="true" />
+              <span>Start live conversation</span>
+            </button>
+          )}
+        </div>
       )}
     </div>
   );
@@ -847,12 +924,12 @@ export function VoiceCaptureStage({
                 aria-live="polite"
                 className="flex items-center gap-2 min-w-0"
               >
-                {isRecording ? (
+                {isRecording || isLiveActive ? (
                   <span
                     className="h-2.5 w-2.5 shrink-0 rounded-full bg-red-700 motion-safe:animate-pulse"
                     aria-hidden="true"
                   />
-                ) : isTranscribing || draftSyncStatus === 'checking' ? (
+                ) : isTranscribing || isLiveConnecting || isLiveStopping || draftSyncStatus === 'checking' ? (
                   <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--fx-ink)]" aria-hidden="true" />
                 ) : (
                   <Mic className="h-3.5 w-3.5 shrink-0 text-[var(--fx-ink-muted)]" aria-hidden="true" />
@@ -865,14 +942,59 @@ export function VoiceCaptureStage({
               <div className="flex items-center gap-2.5 shrink-0">
                 <AudioWaveform
                   stream={activeStream}
-                  isRecording={isRecording}
+                  isRecording={isRecording || isLiveActive}
                   compact
                 />
-                <span className="text-sm font-extrabold tabular-nums text-[var(--fx-ink)]">
-                  {formatElapsed(elapsedSeconds)}/{formatElapsed(MAX_RECORDING_SECONDS)}
-                </span>
+                {isLiveBusy ? (
+                  liveModelSpeaking && onInterruptLivePlayback ? (
+                    <button
+                      type="button"
+                      onClick={onInterruptLivePlayback}
+                      className="fx-focus inline-flex min-h-[30px] items-center gap-1 rounded-[6px] border border-[var(--fx-ink)] bg-[var(--fx-gold)] px-2 py-0.5 text-[11px] font-bold text-[var(--fx-ink)]"
+                    >
+                      <VolumeX className="h-3 w-3" aria-hidden="true" />
+                      <span>Stop audio</span>
+                    </button>
+                  ) : (
+                    <span className="text-xs font-extrabold uppercase tracking-[0.04em] text-red-800">
+                      Live
+                    </span>
+                  )
+                ) : (
+                  <>
+                    {!isGuest && !effectiveMicMessage && !isRecording && !isTranscribing && onStartLive && (
+                      <button
+                        type="button"
+                        onClick={onStartLive}
+                        className="fx-focus inline-flex min-h-[32px] items-center gap-1 rounded-[6px] border border-[var(--fx-ink)]/45 bg-[var(--fx-cream)] px-2 py-0.5 text-[11px] font-bold text-[var(--fx-ink)] hover:border-[var(--fx-ink)]"
+                      >
+                        <Radio className="h-3 w-3 text-red-700" aria-hidden="true" />
+                        <span>Live</span>
+                      </button>
+                    )}
+                    <span className="text-sm font-extrabold tabular-nums text-[var(--fx-ink)]">
+                      {formatElapsed(elapsedSeconds)}/{formatElapsed(MAX_RECORDING_SECONDS)}
+                    </span>
+                  </>
+                )}
               </div>
             </div>
+            {isLiveBusy && (liveUserPartial || liveModelMessage) && (
+              <div className="rounded-[8px] border border-[var(--fx-ink-line)] bg-[var(--fx-cream)] px-2.5 py-2 text-xs space-y-1">
+                {liveUserPartial && (
+                  <p className="font-semibold text-[var(--fx-ink)] break-words">
+                    <span className="font-extrabold">Hearing: </span>
+                    {liveUserPartial}
+                  </p>
+                )}
+                {liveModelMessage && (
+                  <p className="font-medium text-[var(--fx-lilac-ink)] break-words">
+                    <span className="font-extrabold">Assistant: </span>
+                    {liveModelMessage}
+                  </p>
+                )}
+              </div>
+            )}
           </div>
 
           {/* Desktop/tablet left column: centered recorder instrument */}
@@ -1032,8 +1154,24 @@ export function VoiceCaptureStage({
       {/* Fixed Bottom Action Bar — matches Before the Cut button tokens */}
       <div className="shrink-0 border-t border-[var(--fx-ink-line)] bg-[var(--fx-cream)] px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:px-8 lg:px-12">
         <div className="mx-auto flex max-w-[1440px] items-center justify-between gap-2.5 sm:gap-4">
-          {/* Left slot: Cancel while recording, Type instead in guest mode, otherwise Paste/Dictate */}
-          {isRecording ? (
+          {/* Left slot: Interrupt/Live badge while live, Cancel while recording, Type instead in guest mode, otherwise Paste/Dictate */}
+          {isLiveBusy ? (
+            liveModelSpeaking && onInterruptLivePlayback ? (
+              <button
+                type="button"
+                onClick={onInterruptLivePlayback}
+                className="fx-focus inline-flex min-h-[48px] items-center justify-center gap-1.5 rounded-[8px] border border-[var(--fx-ink)] bg-[var(--fx-gold)] px-3.5 sm:px-4 py-2 text-xs sm:text-sm font-bold text-[var(--fx-ink)] whitespace-nowrap"
+              >
+                <VolumeX className="h-4 w-4" aria-hidden="true" />
+                <span>Stop audio</span>
+              </button>
+            ) : (
+              <span className="inline-flex min-h-[48px] items-center gap-1.5 rounded-[8px] border border-[var(--fx-ink)]/25 bg-[var(--fx-cream-card)] px-3 py-2 text-xs font-bold text-[var(--fx-ink)] whitespace-nowrap">
+                <Radio className="h-3.5 w-3.5 text-red-700" aria-hidden="true" />
+                <span>{isLiveConnecting ? 'Connecting…' : 'Live active'}</span>
+              </span>
+            )
+          ) : isRecording ? (
             <button
               type="button"
               onClick={onCancelRecording}
@@ -1064,8 +1202,21 @@ export function VoiceCaptureStage({
             </button>
           )}
 
-          {/* Center primary slot: Record or Stop */}
-          {isRecording ? (
+          {/* Center primary slot: Stop live, Stop clip, or Record */}
+          {isLiveBusy ? (
+            <button
+              type="button"
+              disabled={isLiveStopping}
+              onClick={onStopLive}
+              className="fx-focus inline-flex min-h-[52px] flex-1 sm:flex-none sm:min-w-[210px] items-center justify-center gap-2 rounded-[8px] border-[1.5px] border-red-800 bg-[var(--fx-ink)] px-5 py-2.5 text-sm sm:text-[15px] font-bold text-[var(--fx-cream)] whitespace-nowrap transition-all duration-150 hover:bg-[#2A2724] disabled:opacity-60"
+            >
+              <Square
+                className="h-4 w-4 fill-current text-[var(--fx-gold)]"
+                aria-hidden="true"
+              />
+              <span>{isLiveStopping ? 'Stopping live…' : 'Stop live'}</span>
+            </button>
+          ) : isRecording ? (
             <button
               type="button"
               onClick={onStopRecording}
@@ -1109,10 +1260,10 @@ export function VoiceCaptureStage({
           {/* Right slot: Review ticket */}
           <button
             type="button"
-            disabled={!canReview || isRecording || isTranscribing}
+            disabled={!canReview || isRecording || isTranscribing || isLiveBusy}
             onClick={onGoToReview}
             className={`fx-focus inline-flex min-h-[48px] items-center justify-center gap-1.5 rounded-[8px] border-[1.5px] px-3.5 sm:px-5 py-2 text-xs sm:text-sm font-bold whitespace-nowrap transition-all duration-150 disabled:opacity-45 disabled:hover:translate-y-0 ${
-              canReview && !isRecording && !isTranscribing
+              canReview && !isRecording && !isTranscribing && !isLiveBusy
                 ? 'border-[var(--fx-ink)] bg-[var(--fx-gold)] text-[var(--fx-ink)] fx-editorial-shadow-xs hover:-translate-y-0.5'
                 : 'border-[var(--fx-ink)]/25 bg-[var(--fx-cream-card)] text-[var(--fx-ink-muted)]'
             }`}

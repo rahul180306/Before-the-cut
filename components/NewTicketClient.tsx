@@ -17,6 +17,10 @@ import {
   type VoiceRecordingState,
   type VoiceSttEngineChoice,
 } from './new-ticket/VoiceCaptureStage';
+import {
+  GeminiLiveBrowserSession,
+  type GeminiLiveConnectionState,
+} from '@/lib/gemini-live-client';
 import { ManualEntryStage } from './new-ticket/ManualEntryStage';
 import { TicketReviewStage } from './new-ticket/TicketReviewStage';
 import { createTicketWithRevision } from '@/lib/ticket-store';
@@ -233,6 +237,24 @@ function NewTicketInner() {
   const [voiceNotice, setVoiceNotice] = useState<string | null>(null);
   const [loadedFromDemoSample, setLoadedFromDemoSample] = useState(false);
 
+  // Opt-in Gemini 3.8 Live bilateral counter conversation state
+  const [liveState, setLiveState] = useState<GeminiLiveConnectionState>('idle');
+  const [liveUserPartial, setLiveUserPartial] = useState('');
+  const [liveModelMessage, setLiveModelMessage] = useState('');
+  const [liveModelSpeaking, setLiveModelSpeaking] = useState(false);
+  const liveSessionRef = useRef<GeminiLiveBrowserSession | null>(null);
+  const liveTokenAbortRef = useRef<AbortController | null>(null);
+  const liveSpeakerRef = useRef<DraftTurnSpeaker>(speaker);
+  const liveLangRef = useRef<SarvamSttLanguageCode>(spokenLanguageCode);
+
+  useEffect(() => {
+    liveSpeakerRef.current = speaker;
+  }, [speaker]);
+
+  useEffect(() => {
+    liveLangRef.current = spokenLanguageCode;
+  }, [spokenLanguageCode]);
+
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<Blob[]>([]);
@@ -272,6 +294,19 @@ function NewTicketInner() {
     releaseMic('new-ticket');
   }, [releaseMic]);
 
+  const stopLiveHardwareOnly = useCallback(() => {
+    liveTokenAbortRef.current?.abort();
+    liveTokenAbortRef.current = null;
+    if (liveSessionRef.current) {
+      try {
+        liveSessionRef.current.stop();
+      } catch {
+        // Ignore teardown error
+      }
+      liveSessionRef.current = null;
+    }
+  }, []);
+
   // Check upfront if browser lacks MediaRecorder / getUserMedia support (after mount to avoid SSR hydration mismatch)
   useEffect(() => {
     const unsupported =
@@ -299,6 +334,7 @@ function NewTicketInner() {
       mountedRef.current = false;
       cancelledRef.current = true;
       draftSyncAbortRef.current?.abort();
+      stopLiveHardwareOnly();
       const recorder = mediaRecorderRef.current;
       if (recorder && recorder.state !== 'inactive') {
         try {
@@ -309,7 +345,7 @@ function NewTicketInner() {
       }
       releaseMicrophone();
     };
-  }, [releaseMicrophone]);
+  }, [releaseMicrophone, stopLiveHardwareOnly]);
 
   const getAuthToken = useCallback(async (): Promise<string> => {
     if (!firebaseUser) {
@@ -348,6 +384,12 @@ function NewTicketInner() {
     draftSyncAbortRef.current?.abort();
     draftSyncAbortRef.current = null;
     turnRevisionMapRef.current.clear();
+
+    stopLiveHardwareOnly();
+    setLiveState('idle');
+    setLiveUserPartial('');
+    setLiveModelMessage('');
+    setLiveModelSpeaking(false);
 
     cancelledRef.current = true;
     chunksRef.current = [];
@@ -389,7 +431,7 @@ function NewTicketInner() {
     setCapturedAt(new Date().toISOString());
     setPreviousCaptureView('voice');
     setView('voice');
-  }, [applyDraftState, releaseMicrophone]);
+  }, [applyDraftState, releaseMicrophone, stopLiveHardwareOnly]);
 
   const callExtractEndpoint = useCallback(
     async (
@@ -1391,45 +1433,329 @@ function NewTicketInner() {
     void startRecording();
   }, [startRecording]);
 
-  // Safe mode switching & navigation when recording is active
+  const stopLiveConversation = useCallback(
+    (notice?: string) => {
+      setLiveState('stopping');
+      stopLiveHardwareOnly();
+      releaseMicrophone();
+      if (mountedRef.current) {
+        setLiveState('idle');
+        setLiveUserPartial('');
+        setLiveModelSpeaking(false);
+        if (notice) {
+          setVoiceNotice(notice);
+        }
+      }
+    },
+    [releaseMicrophone, stopLiveHardwareOnly]
+  );
+
+  const handleInterruptLivePlayback = useCallback(() => {
+    liveSessionRef.current?.interruptPlayback();
+    setLiveModelSpeaking(false);
+  }, []);
+
+  const handleLiveSpeakerChange = useCallback(
+    (nextSpeaker: DraftTurnSpeaker) => {
+      const prevSpeaker = liveSpeakerRef.current;
+      if (liveState === 'live' && prevSpeaker !== nextSpeaker && liveSessionRef.current) {
+        const flushed = liveSessionRef.current.flushAndResetTurnBuffer();
+        if (flushed) {
+          void appendAndProcessTurn({
+            speaker: prevSpeaker,
+            spokenLanguageCode: liveLangRef.current,
+            originalText: flushed,
+            capturedAt: new Date().toISOString(),
+            ...(activeQuestionRef.current
+              ? { answeredField: activeQuestionRef.current.targetField }
+              : {}),
+          });
+          setLiveUserPartial('');
+        }
+      }
+      liveSpeakerRef.current = nextSpeaker;
+      setSpeaker(nextSpeaker);
+    },
+    [appendAndProcessTurn, liveState]
+  );
+
+  const startLiveConversation = useCallback(async () => {
+    if (isGuest || storageMode === 'preview') return;
+    if (recordingState !== 'idle' || liveState !== 'idle') return;
+
+    setVoiceError(null);
+    setVoiceErrorKind(null);
+    setVoiceNotice(null);
+
+    if (!isOnline) {
+      setVoiceError(t('newTicket.offlineNotice'));
+      setVoiceErrorKind('temporary');
+      return;
+    }
+
+    if (
+      typeof window === 'undefined' ||
+      typeof WebSocket === 'undefined' ||
+      typeof navigator === 'undefined' ||
+      !navigator.mediaDevices ||
+      typeof navigator.mediaDevices.getUserMedia !== 'function'
+    ) {
+      setVoiceError(
+        'Live voice conversation is unavailable in this browser. Use Record clip or Type instead.'
+      );
+      setVoiceErrorKind('temporary');
+      return;
+    }
+
+    if (!acquireMic('new-ticket')) {
+      setVoiceError(t('newTicket.micBusyByLuna'));
+      setVoiceErrorKind('temporary');
+      return;
+    }
+
+    const sessionId = draftSessionIdRef.current;
+    setLiveState('connecting');
+    setLiveUserPartial('');
+    setLiveModelMessage('');
+    setLiveModelSpeaking(false);
+
+    let stream: MediaStream | null = null;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+          channelCount: 1,
+        },
+      });
+    } catch (err) {
+      releaseMicrophone();
+      if (mountedRef.current && sessionId === draftSessionIdRef.current) {
+        setLiveState('idle');
+        setMicIssue(mapMediaErrorState(err));
+      }
+      return;
+    }
+
+    if (!mountedRef.current || sessionId !== draftSessionIdRef.current) {
+      stream.getTracks().forEach((tr) => tr.stop());
+      releaseMicrophone();
+      return;
+    }
+
+    mediaStreamRef.current = stream;
+    setActiveStream(stream);
+    setMicIssue(null);
+
+    const abortController = new AbortController();
+    liveTokenAbortRef.current = abortController;
+
+    type LiveTokenResponsePayload = {
+      token?: unknown;
+      wsUrl?: unknown;
+      model?: unknown;
+      error?: unknown;
+      code?: unknown;
+    } | null;
+    let tokenData: LiveTokenResponsePayload = null;
+    let responseStatus = 0;
+    try {
+      const authToken = await getAuthToken();
+      const resp = await fetch('/api/voice/live-token', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({
+          ownerLanguage,
+          spokenLanguageCode,
+        }),
+        signal: abortController.signal,
+      });
+      responseStatus = resp.status;
+      tokenData = (await resp.json().catch(() => null)) as LiveTokenResponsePayload;
+      if (!resp.ok) {
+        const serverErr =
+          tokenData && typeof tokenData.error === 'string' && tokenData.error.trim()
+            ? tokenData.error.trim()
+            : 'Could not start live conversation right now. Use Record clip or Type instead.';
+        const serverCode =
+          tokenData && typeof tokenData.code === 'string' ? tokenData.code : '';
+        throw new VoiceRequestError(
+          classifyVoiceApiError({
+            status: responseStatus,
+            code: serverCode,
+            serverError: serverErr,
+            phase: 'transcribe',
+          })
+        );
+      }
+    } catch (err) {
+      releaseMicrophone();
+      liveTokenAbortRef.current = null;
+      if (!mountedRef.current || sessionId !== draftSessionIdRef.current) return;
+      setLiveState('idle');
+      if (err instanceof Error && err.name === 'AbortError') return;
+      if (err instanceof VoiceRequestError) {
+        setVoiceError(err.classified.message);
+        setVoiceErrorKind(err.classified.kind);
+      } else {
+        setVoiceError(
+          'Could not connect live conversation right now. You can still use Record clip or Type instead.'
+        );
+        setVoiceErrorKind('temporary');
+      }
+      return;
+    }
+
+    liveTokenAbortRef.current = null;
+    if (!mountedRef.current || sessionId !== draftSessionIdRef.current) {
+      releaseMicrophone();
+      return;
+    }
+
+    const token = typeof tokenData?.token === 'string' ? tokenData.token : '';
+    const wsUrl = typeof tokenData?.wsUrl === 'string' ? tokenData.wsUrl : '';
+    const model = typeof tokenData?.model === 'string' ? tokenData.model : 'gemini-3.8-live';
+    if (!token || !wsUrl) {
+      releaseMicrophone();
+      setLiveState('idle');
+      setVoiceError('Live session credentials were incomplete. Use Record clip or Type instead.');
+      setVoiceErrorKind('temporary');
+      return;
+    }
+
+    const liveSession = new GeminiLiveBrowserSession({
+      wsUrl,
+      token,
+      model,
+      stream,
+      onReady: () => {
+        if (!mountedRef.current || sessionId !== draftSessionIdRef.current) return;
+        setLiveState('live');
+        setVoiceNotice(
+          'Live conversation active with Gemini 3.8 Live. Speak naturally and verify measurements before saving.'
+        );
+      },
+      onUserTranscriptUpdate: (partial) => {
+        if (!mountedRef.current || sessionId !== draftSessionIdRef.current) return;
+        setLiveUserPartial(partial);
+      },
+      onModelTranscriptUpdate: (partial) => {
+        if (!mountedRef.current || sessionId !== draftSessionIdRef.current) return;
+        setLiveModelMessage(partial);
+      },
+      onTurnComplete: ({ userTranscript, modelTranscript }) => {
+        if (!mountedRef.current || sessionId !== draftSessionIdRef.current) return;
+        setLiveUserPartial('');
+        if (modelTranscript) {
+          setLiveModelMessage(modelTranscript);
+        }
+        if (userTranscript) {
+          void appendAndProcessTurn({
+            speaker: liveSpeakerRef.current,
+            spokenLanguageCode: liveLangRef.current,
+            originalText: userTranscript,
+            capturedAt: new Date().toISOString(),
+            ...(activeQuestionRef.current
+              ? { answeredField: activeQuestionRef.current.targetField }
+              : {}),
+          });
+        }
+      },
+      onPlaybackChange: (speaking) => {
+        if (!mountedRef.current || sessionId !== draftSessionIdRef.current) return;
+        setLiveModelSpeaking(speaking);
+      },
+      onError: (msg) => {
+        liveSessionRef.current = null;
+        releaseMicrophone();
+        if (!mountedRef.current || sessionId !== draftSessionIdRef.current) return;
+        setLiveState('idle');
+        setLiveModelSpeaking(false);
+        setLiveUserPartial('');
+        setVoiceError(msg);
+        setVoiceErrorKind('temporary');
+      },
+      onClosed: (reason) => {
+        liveSessionRef.current = null;
+        releaseMicrophone();
+        if (!mountedRef.current || sessionId !== draftSessionIdRef.current) return;
+        setLiveState('idle');
+        setLiveModelSpeaking(false);
+        setLiveUserPartial('');
+        setVoiceNotice(reason || 'Live conversation stopped. Microphone released.');
+      },
+    });
+
+    liveSessionRef.current = liveSession;
+    liveSession.start();
+  }, [
+    acquireMic,
+    appendAndProcessTurn,
+    getAuthToken,
+    isGuest,
+    isOnline,
+    liveState,
+    ownerLanguage,
+    recordingState,
+    releaseMicrophone,
+    spokenLanguageCode,
+    storageMode,
+    t,
+  ]);
+
+  // Safe mode switching & navigation when recording or live session is active
   const requestSwitchToManual = useCallback(() => {
-    if (recordingState === 'recording') {
+    if (recordingState === 'recording' || liveState !== 'idle') {
       setPendingSwitch('manual');
       return;
     }
     setPreviousCaptureView('manual');
     setView('manual');
-  }, [recordingState]);
+  }, [liveState, recordingState]);
 
   const requestBackToDashboard = useCallback(() => {
-    if (recordingState === 'recording') {
+    if (recordingState === 'recording' || liveState !== 'idle') {
       setPendingSwitch('dashboard');
       return;
     }
     void router.push('/dashboard');
-  }, [recordingState, router]);
+  }, [liveState, recordingState, router]);
 
   const handleConfirmSwitchStopAndKeep = useCallback(() => {
     const target = pendingSwitch;
     setPendingSwitch(null);
-    stopRecording('user');
+    if (liveState !== 'idle') {
+      stopLiveConversation('Live conversation stopped. Captured turns kept in draft.');
+    }
+    if (recordingState === 'recording') {
+      stopRecording('user');
+    }
     if (target === 'manual') {
       setPreviousCaptureView('manual');
       setView('manual');
     }
-  }, [pendingSwitch, stopRecording]);
+  }, [liveState, pendingSwitch, recordingState, stopLiveConversation, stopRecording]);
 
   const handleConfirmSwitchDiscard = useCallback(() => {
     const target = pendingSwitch;
     setPendingSwitch(null);
-    cancelRecording();
+    if (liveState !== 'idle') {
+      stopLiveConversation();
+    }
+    if (recordingState === 'recording') {
+      cancelRecording();
+    }
     if (target === 'manual') {
       setPreviousCaptureView('manual');
       setView('manual');
     } else if (target === 'dashboard') {
       void router.push('/dashboard');
     }
-  }, [cancelRecording, pendingSwitch, router]);
+  }, [cancelRecording, liveState, pendingSwitch, recordingState, router, stopLiveConversation]);
 
   // Field change handlers (mark edited fields dirty so recalculation preserves manual work)
   const markDirty = useCallback((field: MergeFieldKey) => {
@@ -1887,7 +2213,7 @@ function NewTicketInner() {
                 <LanguageSwitcher compact />
               </div>
 
-              {hasDraftContent && recordingState === 'idle' && !submitting && (
+              {hasDraftContent && recordingState === 'idle' && liveState === 'idle' && !submitting && (
                 <button
                   type="button"
                   onClick={() => setPendingDiscard(true)}
@@ -1966,7 +2292,7 @@ function NewTicketInner() {
               isGuest={isGuest}
               onLoadGuestSample={handleLoadGuestSample}
               speaker={speaker}
-              onSpeakerChange={setSpeaker}
+              onSpeakerChange={handleLiveSpeakerChange}
               spokenLanguageCode={spokenLanguageCode}
               onSpokenLanguageCodeChange={setSpokenLanguageCode}
               sttProvider={sttProvider}
@@ -1987,6 +2313,13 @@ function NewTicketInner() {
               canReview={canReviewFromVoice}
               draftPreview={draftPreview}
               activeQuestion={activeQuestion}
+              liveState={liveState}
+              liveUserPartial={liveUserPartial}
+              liveModelMessage={liveModelMessage}
+              liveModelSpeaking={liveModelSpeaking}
+              onStartLive={() => void startLiveConversation()}
+              onStopLive={() => stopLiveConversation()}
+              onInterruptLivePlayback={handleInterruptLivePlayback}
               onAnswerQuestion={(answer, targetField) =>
                 void appendAndProcessTurn({
                   speaker,
@@ -2059,7 +2392,7 @@ function NewTicketInner() {
           )}
         </main>
 
-        {/* Safe transition modal when attempting to switch modes or leave while recording */}
+        {/* Safe transition modal when attempting to switch modes or leave while recording or live */}
         {pendingSwitch && (
           <div
             role="dialog"
@@ -2073,12 +2406,18 @@ function NewTicketInner() {
                   id="recording-switch-title"
                   className="text-lg font-extrabold tracking-[-0.02em] text-[var(--fx-ink)]"
                 >
-                  Recording in progress (00:{String(Math.min(elapsedSeconds, MAX_RECORDING_SECONDS)).padStart(2, '0')})
+                  {liveState !== 'idle'
+                    ? 'Live conversation in progress'
+                    : `Recording in progress (00:${String(Math.min(elapsedSeconds, MAX_RECORDING_SECONDS)).padStart(2, '0')})`}
                 </h2>
                 <p className="text-sm leading-relaxed text-[var(--fx-ink-muted)]">
-                  {pendingSwitch === 'manual'
-                    ? 'Stop and keep this clip while switching to manual entry, or discard the clip and release the microphone.'
-                    : 'Leaving this ticket will discard the active recording and release the microphone.'}
+                  {liveState !== 'idle'
+                    ? pendingSwitch === 'manual'
+                      ? 'Stop the live dialogue and keep captured turns while switching to manual entry, or stay in the live session.'
+                      : 'Leaving this ticket will stop the active live conversation and release the microphone.'
+                    : pendingSwitch === 'manual'
+                      ? 'Stop and keep this clip while switching to manual entry, or discard the clip and release the microphone.'
+                      : 'Leaving this ticket will discard the active recording and release the microphone.'}
                 </p>
               </div>
 
@@ -2089,7 +2428,9 @@ function NewTicketInner() {
                     onClick={handleConfirmSwitchStopAndKeep}
                     className="fx-focus inline-flex min-h-[44px] w-full items-center justify-center rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-ink)] px-4 py-2.5 text-sm font-bold text-[var(--fx-cream)] hover:bg-[#2A2724]"
                   >
-                    Stop &amp; keep clip, switch to manual
+                    {liveState !== 'idle'
+                      ? 'Stop live & keep turns, switch to manual'
+                      : 'Stop & keep clip, switch to manual'}
                   </button>
                 )}
 
@@ -2098,9 +2439,13 @@ function NewTicketInner() {
                   onClick={handleConfirmSwitchDiscard}
                   className="fx-focus inline-flex min-h-[44px] w-full items-center justify-center rounded-[8px] border-[1.5px] border-red-700 bg-red-50 px-4 py-2.5 text-sm font-bold text-red-900 hover:bg-red-100"
                 >
-                  {pendingSwitch === 'manual'
-                    ? 'Discard clip & switch to manual'
-                    : 'Discard clip & leave to dashboard'}
+                  {liveState !== 'idle'
+                    ? pendingSwitch === 'manual'
+                      ? 'Stop live & switch to manual'
+                      : 'Stop live & leave to dashboard'
+                    : pendingSwitch === 'manual'
+                      ? 'Discard clip & switch to manual'
+                      : 'Discard clip & leave to dashboard'}
                 </button>
 
                 <button
@@ -2108,7 +2453,7 @@ function NewTicketInner() {
                   onClick={() => setPendingSwitch(null)}
                   className="fx-focus inline-flex min-h-[44px] w-full items-center justify-center rounded-[8px] border border-[var(--fx-ink)]/35 bg-white px-4 py-2.5 text-sm font-semibold text-[var(--fx-ink)] hover:border-[var(--fx-ink)]"
                 >
-                  Keep recording
+                  {liveState !== 'idle' ? 'Keep live conversation' : 'Keep recording'}
                 </button>
               </div>
             </div>

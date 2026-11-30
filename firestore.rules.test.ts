@@ -396,3 +396,61 @@ test('two-session correction flow: blouse half an inch -> quarter inch, fold onl
   // Confirming the current Rev #2 succeeds
   assert.doesNotThrow(() => validateConfirmationAttempt(ticketAwaitingRev2, 2));
 });
+
+test('firestore.rules enforces tenant-scoped owner access and strict schema on /shops/{shopId}/tickets/{ticketId}/assistantMessages/{messageId}', async () => {
+  const { isValidPersistedAssistantMessage } = await import('./lib/assistant-chat-store.ts');
+  const rulesText = readFileSync('./firestore.rules', 'utf8');
+
+  assert.match(rulesText, /function isValidAssistantMessage\(data, shopId, ticketId, messageId\)/);
+  assert.match(rulesText, /match \/assistantMessages\/\{messageId\}/);
+
+  const validMsg = {
+    messageId: 'msg-101',
+    ticketId: 'tkt-001',
+    shopId: 'shop-owner-a',
+    role: 'assistant' as const,
+    text: 'BTC-0001 sleeve length is 1/2 inch fold only.',
+    provenance: 'Ticket BTC-0001 (Rev #1)',
+    ticketNumber: 'BTC-0001',
+    revisionNumber: 1,
+    sequence: 2,
+    createdAt: '2026-11-29T10:00:00.000Z',
+  };
+
+  assert.equal(
+    isValidPersistedAssistantMessage(validMsg, 'shop-owner-a', 'tkt-001', 'msg-101'),
+    true
+  );
+
+  // Reject cross-shop mismatch
+  assert.equal(
+    isValidPersistedAssistantMessage(validMsg, 'shop-owner-b', 'tkt-001', 'msg-101'),
+    false
+  );
+  // Reject cross-ticket mismatch
+  assert.equal(
+    isValidPersistedAssistantMessage(validMsg, 'shop-owner-a', 'tkt-002', 'msg-101'),
+    false
+  );
+  // Reject invalid role
+  assert.equal(
+    isValidPersistedAssistantMessage(
+      { ...validMsg, role: 'system' },
+      'shop-owner-a',
+      'tkt-001',
+      'msg-101'
+    ),
+    false
+  );
+  // Reject unexpected extra property
+  assert.equal(
+    isValidPersistedAssistantMessage(
+      { ...validMsg, extraField: 'not-allowed' },
+      'shop-owner-a',
+      'tkt-001',
+      'msg-101'
+    ),
+    false
+  );
+});
+

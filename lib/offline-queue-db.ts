@@ -263,21 +263,32 @@ export async function wipeOfflineQueueAndBroadcast(
       if (type === 'TRUST_REVOKED' && uid) {
         setTrustedOfflineEnabledForUid(uid, false);
       }
-      if (type === 'SIGN_OUT') {
-        // Also clear Ask Luna session memory in this tab
+      if (type === 'SIGN_OUT' || type === 'ACCOUNT_SWITCH') {
+        // Clear Ask Luna owner chat cache and session memory on sign-out or account switch
         try {
-          const keysToRemove: string[] = [];
+          const localKeysToRemove: string[] = [];
+          for (let i = 0; i < window.localStorage.length; i += 1) {
+            const k = window.localStorage.key(i);
+            if (k && k.startsWith('btc_luna_owner_chat_v1:')) {
+              localKeysToRemove.push(k);
+            }
+          }
+          for (const k of localKeysToRemove) {
+            window.localStorage.removeItem(k);
+          }
+
+          const sessionKeysToRemove: string[] = [];
           for (let i = 0; i < window.sessionStorage.length; i += 1) {
             const k = window.sessionStorage.key(i);
             if (k && k.startsWith('btc_luna_session_v1:')) {
-              keysToRemove.push(k);
+              sessionKeysToRemove.push(k);
             }
           }
-          for (const k of keysToRemove) {
+          for (const k of sessionKeysToRemove) {
             window.sessionStorage.removeItem(k);
           }
         } catch {
-          // Ignore sessionStorage errors
+          // Ignore storage errors
         }
       }
 

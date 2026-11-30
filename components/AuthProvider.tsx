@@ -9,25 +9,10 @@ import React, {
   useRef,
   useState,
 } from 'react';
-import {
-  onAuthStateChanged,
-  signInWithPopup,
-  signOut as firebaseSignOut,
-  type User,
-} from 'firebase/auth';
-import {
-  extractFirestoreErrorCode,
-  FirestoreDiagnosticError,
-  getFirebaseServices,
-  isFirebaseConfigured,
-  testFirestoreConnection,
-} from '@/lib/firebase';
-import {
-  ensureShopProfile,
-  updateShopProfile,
-  type StorageMode,
-} from '@/lib/ticket-store';
-import type { ShopProfile, SupportedLanguage } from '@/lib/types';
+import type { User } from 'firebase/auth';
+import firebaseConfig from '@/firebase-applet-config.json';
+import { extractFirestoreErrorCode, type ShopProfile, type SupportedLanguage } from '@/lib/types';
+import type { StorageMode } from '@/lib/ticket-store';
 import {
   clearGuestSessionFlag,
   GUEST_DEMO_SHOP_ID,
@@ -39,6 +24,15 @@ import {
   setActiveOfflineSession,
   wipeOfflineQueueAndBroadcast,
 } from '@/lib/offline-queue-db';
+
+function checkFirebaseConfigured(): boolean {
+  return Boolean(
+    firebaseConfig?.apiKey &&
+      firebaseConfig?.projectId &&
+      firebaseConfig.projectId !== 'remixed-project-id' &&
+      firebaseConfig?.firestoreDatabaseId
+  );
+}
 
 export interface ShopSetupError {
   code: string;
@@ -81,9 +75,10 @@ interface AuthContextValue {
 const AuthContext = createContext<AuthContextValue | null>(null);
 
 function toSafeShopSetupError(err: unknown): ShopSetupError {
-  if (err instanceof FirestoreDiagnosticError) {
-    const code = err.code;
-    const operation = err.operationType;
+  if (err && typeof err === 'object' && (err as { name?: unknown }).name === 'FirestoreDiagnosticError') {
+    const diag = err as { code?: string; operationType?: string };
+    const code = diag.code || 'unknown';
+    const operation = diag.operationType || 'setup';
     if (code === 'permission-denied') {
       return {
         code,
@@ -118,7 +113,7 @@ function toSafeShopSetupError(err: unknown): ShopSetupError {
 }
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
-  const firebaseAvailable = isFirebaseConfigured();
+  const firebaseAvailable = checkFirebaseConfigured();
 
   const [firebaseStatus, setFirebaseStatus] = useState<'loading' | 'signed-out' | 'signed-in'>(
     firebaseAvailable ? 'loading' : 'signed-out'
@@ -154,6 +149,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         const hasGuestFlag = isGuestSessionFlagSet();
         if (hasGuestFlag && !activeUidRef.current) {
           try {
+            const { ensureShopProfile } = await import('@/lib/ticket-store');
             const previewShop = await ensureShopProfile('preview', {
               uid: GUEST_DEMO_SHOP_ID,
             });
@@ -196,6 +192,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     try {
       // Ensure the Firebase Auth ID token (including verified-email claim) is minted before Firestore calls
       await user.getIdToken();
+      const { ensureShopProfile } = await import('@/lib/ticket-store');
       const profile = await ensureShopProfile('firebase', {
         uid: user.uid,
         displayName: user.displayName,
@@ -225,40 +222,64 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   useEffect(() => {
-    const services = getFirebaseServices();
-    if (!services) {
+    if (!firebaseAvailable) {
       return;
     }
 
-    void testFirestoreConnection().then((res) => {
-      if (mountedRef.current) {
-        setFirestoreOnline(res.ok && !res.offline);
-      }
-    });
+    let cancelled = false;
+    let unsubscribe: (() => void) | null = null;
 
-    const unsubscribe = onAuthStateChanged(services.auth, async (user) => {
-      if (!mountedRef.current) return;
+    void (async () => {
+      try {
+        const [{ onAuthStateChanged }, { getFirebaseServices, testFirestoreConnection }] =
+          await Promise.all([import('firebase/auth'), import('@/lib/firebase')]);
+        if (cancelled || !mountedRef.current) return;
 
-      if (user) {
-        await initializeShopForUser(user);
-      } else {
-        activeUidRef.current = null;
-        setFirebaseUser(null);
-        setFirebaseShop(null);
-        setShopSetupError(null);
-        setFirebaseStatus('signed-out');
+        const services = getFirebaseServices();
+        if (!services) return;
+
+        void testFirestoreConnection().then((res) => {
+          if (!cancelled && mountedRef.current) {
+            setFirestoreOnline(res.ok && !res.offline);
+          }
+        });
+
+        unsubscribe = onAuthStateChanged(services.auth, async (user) => {
+          if (cancelled || !mountedRef.current) return;
+
+          if (user) {
+            await initializeShopForUser(user);
+          } else {
+            activeUidRef.current = null;
+            setFirebaseUser(null);
+            setFirebaseShop(null);
+            setShopSetupError(null);
+            setFirebaseStatus('signed-out');
+          }
+        });
+      } catch {
+        if (!cancelled && mountedRef.current) {
+          setFirebaseStatus('signed-out');
+        }
       }
-    });
+    })();
 
     return () => {
-      unsubscribe();
+      cancelled = true;
+      if (unsubscribe) {
+        unsubscribe();
+      }
     };
-  }, [initializeShopForUser]);
+  }, [firebaseAvailable, initializeShopForUser]);
 
   const signInWithGoogle = useCallback(async (): Promise<boolean> => {
     setAuthError(null);
     setShopSetupError(null);
     setGuestExitRedirect(false);
+    const [{ signInWithPopup }, { getFirebaseServices }] = await Promise.all([
+      import('firebase/auth'),
+      import('@/lib/firebase'),
+    ]);
     const services = getFirebaseServices();
     if (!services) {
       setAuthError('Firebase Authentication is not configured for this workspace.');
@@ -324,6 +345,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setGuestSessionFlag();
     setGuestExitRedirect(false);
     setAuthError(null);
+    const { ensureShopProfile } = await import('@/lib/ticket-store');
     const previewShop = await ensureShopProfile('preview', {
       uid: GUEST_DEMO_SHOP_ID,
     });
@@ -347,6 +369,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, [firebaseUser]);
 
   const retryShopSetup = useCallback(async (): Promise<boolean> => {
+    const { getFirebaseServices } = await import('@/lib/firebase');
     const services = getFirebaseServices();
     const currentUser = services?.auth.currentUser ?? firebaseUser;
     if (!currentUser) {
@@ -374,6 +397,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const signOut = useCallback(async (): Promise<void> => {
     const previousUid = activeUidRef.current ?? firebaseUser?.uid ?? null;
+    const [{ signOut: firebaseSignOut }, { getFirebaseServices }] = await Promise.all([
+      import('firebase/auth'),
+      import('@/lib/firebase'),
+    ]);
     const services = getFirebaseServices();
     if (services && services.auth.currentUser) {
       await firebaseSignOut(services.auth);
@@ -409,6 +436,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (!shop) {
         throw new Error('No active shop session.');
       }
+      const { updateShopProfile } = await import('@/lib/ticket-store');
       const updated = await updateShopProfile(storageMode, shop.shopId, updates);
       if (storageMode === 'preview') {
         setGuestShop(updated);
@@ -428,7 +456,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       storageMode,
       firebaseAvailable,
       firestoreOnline,
-      liveVoiceAvailable: false,
+      liveVoiceAvailable: Boolean(!isGuest && status === 'signed-in' && firestoreOnline),
       firebaseUser,
       shop,
       authError,

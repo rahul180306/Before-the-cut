@@ -81,3 +81,16 @@ test('status and confirmed revision are kept', () => {
 test('the built-in sample ticket is the one excluded from migration', () => {
   assert.equal(GUEST_SAMPLE_TICKET_ID, 'btc-0017');
 });
+
+test('guest Ask Luna chat storage key matches removeGuestTicket cleanup key', async () => {
+  const { resolveAuthorizedChatScope } = await import('./lib/assistant-chat-store.ts');
+  const { GUEST_DEMO_SHOP_ID } = await import('./lib/guest-session.ts');
+  const scope = resolveAuthorizedChatScope({
+    mode: 'preview',
+    authenticatedUid: null,
+    ticketShopId: GUEST_DEMO_SHOP_ID,
+    ticketId: 'btc-0018',
+  });
+  assert.equal(scope.localStorageKey, 'btc_luna_guest_chat_v1:preview-shop-owner:btc-0018');
+});
+

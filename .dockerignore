@@ -3,9 +3,7 @@ node_modules
 .git
 .gitignore
 .aistudio
-.env
-.env.local
-.env.*.local
+.env*
 !.env.example
 *.log
 *.tsbuildinfo
@@ -13,5 +11,6 @@ node_modules
 test
 coverage
 Dockerfile
+docker-compose.yml
 .dockerignore
 README.md

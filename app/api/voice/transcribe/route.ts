@@ -4,10 +4,10 @@ import { SarvamConfigError, SarvamUpstreamError } from '@/lib/sarvam-server';
 import { resolveProxySafeErrorStatus } from '@/lib/assistant-engine';
 import {
   isValidVoiceSttProviderChoice,
-  parseVoiceSttProviderChoice,
   transcribeAudioWithFallback,
   TranscriptionConfigError,
   TranscriptionUpstreamError,
+  type VoiceSttProviderChoice,
 } from '@/lib/voice-transcribe-server';
 import {
   isValidSttLanguageCode,
@@ -66,7 +66,7 @@ export async function POST(req: Request) {
     }
 
     const rawProvider = formData.get('provider');
-    let requestProvider: string | undefined;
+    let preferredProvider: VoiceSttProviderChoice | undefined;
     if (typeof rawProvider === 'string' && rawProvider.trim()) {
       if (!isValidVoiceSttProviderChoice(rawProvider)) {
         return NextResponse.json(
@@ -77,9 +77,8 @@ export async function POST(req: Request) {
           { status: 400, headers: NO_STORE_HEADERS }
         );
       }
-      requestProvider = rawProvider.trim();
+      preferredProvider = rawProvider.trim().toLowerCase() as VoiceSttProviderChoice;
     }
-    const preferredProvider = parseVoiceSttProviderChoice(requestProvider);
 
     const validation = validateAudioUpload(fileEntry.size, fileEntry.type);
     if (!validation.ok) {
@@ -100,7 +99,7 @@ export async function POST(req: Request) {
       mimeType: validation.normalizedMime,
       fileName: originalFileName,
       languageCode,
-      preferredProvider,
+      ...(preferredProvider ? { preferredProvider } : {}),
     });
 
     return NextResponse.json(
@@ -119,7 +118,13 @@ export async function POST(req: Request) {
         { status: resolveProxySafeErrorStatus(err.status), headers: NO_STORE_HEADERS }
       );
     }
-    if (err instanceof SarvamConfigError || err instanceof TranscriptionConfigError) {
+    if (err instanceof TranscriptionConfigError) {
+      return NextResponse.json(
+        { error: err.message, code: err.code },
+        { status: resolveProxySafeErrorStatus(err.status), headers: NO_STORE_HEADERS }
+      );
+    }
+    if (err instanceof SarvamConfigError) {
       return NextResponse.json(
         { error: err.message, code: 'TRANSCRIPTION_NOT_CONFIGURED' },
         { status: resolveProxySafeErrorStatus(err.status), headers: NO_STORE_HEADERS }

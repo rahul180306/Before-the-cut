@@ -26,9 +26,14 @@
 }
 
 @theme inline {
-  --font-sans: "Manrope", "Noto Sans Tamil", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-sans: "Manrope", "Noto Sans Tamil", "Noto Sans Devanagari", "Noto Sans Telugu", "Noto Sans Kannada", "Noto Sans Malayalam", "Noto Sans Bengali", ui-sans-serif, system-ui, -apple-system, sans-serif;
   --font-serif: "Instrument Serif", Georgia, "Times New Roman", serif;
   --font-tamil: "Noto Sans Tamil", "Manrope", ui-sans-serif, system-ui, sans-serif;
+  --font-devanagari: "Noto Sans Devanagari", "Manrope", ui-sans-serif, system-ui, sans-serif;
+  --font-telugu: "Noto Sans Telugu", "Manrope", ui-sans-serif, system-ui, sans-serif;
+  --font-kannada: "Noto Sans Kannada", "Manrope", ui-sans-serif, system-ui, sans-serif;
+  --font-malayalam: "Noto Sans Malayalam", "Manrope", ui-sans-serif, system-ui, sans-serif;
+  --font-bengali: "Noto Sans Bengali", "Manrope", ui-sans-serif, system-ui, sans-serif;
 }
 
 html {
@@ -48,6 +53,31 @@ body {
 
 html[data-ui-locale="ta-IN"] body {
   font-family: var(--font-tamil);
+  line-height: 1.58;
+}
+
+html[data-ui-locale="hi-IN"] body {
+  font-family: var(--font-devanagari);
+  line-height: 1.58;
+}
+
+html[data-ui-locale="te-IN"] body {
+  font-family: var(--font-telugu);
+  line-height: 1.62;
+}
+
+html[data-ui-locale="kn-IN"] body {
+  font-family: var(--font-kannada);
+  line-height: 1.6;
+}
+
+html[data-ui-locale="ml-IN"] body {
+  font-family: var(--font-malayalam);
+  line-height: 1.62;
+}
+
+html[data-ui-locale="bn-IN"] body {
+  font-family: var(--font-bengali);
   line-height: 1.58;
 }
 

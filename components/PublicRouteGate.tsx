@@ -1,10 +1,12 @@
 "use client";
 
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useSyncExternalStore, type ReactNode } from 'react';
 import { useRouter } from 'next/navigation';
 import { resolveRouteAccess } from '@/lib/route-guards';
 import { useAuth } from '@/components/AuthProvider';
 import { AuthLoadingScreen } from '@/components/AuthLoadingScreen';
+
+const emptySubscribe = () => () => {};
 
 /**
  * Signed-in visitors get bounced to their workspace, but only after hydration:
@@ -34,11 +36,11 @@ function PublicGateInner({ children }: { children: ReactNode }) {
 }
 
 export function PublicRouteGate({ children }: { children: ReactNode }) {
-  const [mounted, setMounted] = useState(false);
-
-  useEffect(() => {
-    setMounted(true);
-  }, []);
+  const mounted = useSyncExternalStore(
+    emptySubscribe,
+    () => true,
+    () => false
+  );
 
   if (!mounted) {
     return <>{children}</>;

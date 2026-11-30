@@ -235,6 +235,8 @@ export function isValidSttLanguageCode(code: unknown): code is SarvamSttLanguage
   return typeof code === 'string' && SUPPORTED_STT_LANGUAGE_SET.has(code);
 }
 
+export type OwnerLanguageChoice = 'en' | 'ta' | 'hi' | 'te' | 'kn' | 'ml' | 'bn';
+
 export function isValidOwnerLanguage(lang: unknown): lang is SupportedLanguage {
   return lang === 'en' || lang === 'ta';
 }

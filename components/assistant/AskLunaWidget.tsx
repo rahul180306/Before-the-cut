@@ -11,8 +11,6 @@ import {
   Sparkles,
   Square,
   Trash2,
-  Volume2,
-  VolumeX,
   WifiOff,
   X,
 } from 'lucide-react';
@@ -26,7 +24,6 @@ import {
 } from '@/lib/voice-intake';
 import {
   parseAssistantAskResponse,
-  parseTtsAudioResponse,
   parseVoiceTranscribeResponse,
 } from '@/lib/assistant-client';
 import {
@@ -34,6 +31,13 @@ import {
   buildTicketContextSummary,
   type TicketAssistantRef,
 } from '@/lib/assistant-engine';
+import {
+  type AssistantChatScopeContext,
+  type PersistedAssistantMessage,
+  resolveAuthorizedChatScope,
+  TicketChatSessionCoordinator,
+} from '@/lib/assistant-chat-store';
+import { subscribeOfflineSessionWipe } from '@/lib/offline-queue-db';
 import type { TicketRecord } from '@/lib/types';
 
 export interface AskLunaWidgetProps {
@@ -49,9 +53,11 @@ interface ChatMessage {
   provenance?: string;
   ticketRef?: TicketAssistantRef;
   notice?: string;
+  sequence: number;
+  createdAt: string;
 }
 
-const MAX_STORED_MESSAGES = 12; // 6 turns per ticket
+const MAX_STORED_MESSAGES = 60;
 const MAX_PTT_SECONDS = 25;
 
 function pickRecorderMime(): string | null {
@@ -65,6 +71,27 @@ function pickRecorderMime(): string | null {
 
 function makeMsgId(): string {
   return `msg-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+}
+
+function toUiChatMessage(msg: PersistedAssistantMessage, ticket: TicketRecord): ChatMessage {
+  return {
+    id: msg.messageId,
+    role: msg.role,
+    text: msg.text,
+    ...(msg.provenance ? { provenance: msg.provenance } : {}),
+    ...(msg.notice ? { notice: msg.notice } : {}),
+    ticketRef: {
+      ticketId: ticket.ticketId,
+      ticketNumber: msg.ticketNumber || ticket.ticketNumber,
+      garment: ticket.garment,
+      status: ticket.status,
+      latestRevisionNumber: msg.revisionNumber ?? ticket.latestRevisionNumber,
+      confirmedRevisionNumber: ticket.confirmedRevisionNumber,
+      updatedAt: ticket.updatedAt,
+    },
+    sequence: msg.sequence,
+    createdAt: msg.createdAt,
+  };
 }
 
 export function AskLunaWidget({
@@ -82,21 +109,50 @@ export function AskLunaWidget({
   );
   const isGuestMode = Boolean(isGuest && !isSignedInOwner && shop);
   const effectiveOnline = isOnline && !isOfflineReadOnly;
+  const activeUid = firebaseUser?.uid ?? null;
+
+  const chatScopeContext = useMemo<AssistantChatScopeContext | null>(() => {
+    if (isGuestMode) {
+      return {
+        mode: 'preview',
+        authenticatedUid: null,
+        ticketShopId: ticket.shopId,
+        ticketId: ticket.ticketId,
+      };
+    }
+    if (isSignedInOwner && activeUid) {
+      return {
+        mode: 'firebase',
+        authenticatedUid: activeUid,
+        ticketShopId: ticket.shopId,
+        ticketId: ticket.ticketId,
+      };
+    }
+    return null;
+  }, [isGuestMode, isSignedInOwner, activeUid, ticket.shopId, ticket.ticketId]);
+
+  const currentScopeKey = useMemo(() => {
+    if (!chatScopeContext) return null;
+    try {
+      return resolveAuthorizedChatScope(chatScopeContext).scopeKey;
+    } catch {
+      return null;
+    }
+  }, [chatScopeContext]);
 
   const [open, setOpen] = useState(false);
-  const [summaryExpanded, setSummaryExpanded] = useState(true);
+  const [summaryExpanded, setSummaryExpanded] = useState(false);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [historyLoading, setHistoryLoading] = useState<boolean>(() => Boolean(currentScopeKey));
+  const [confirmingClear, setConfirmingClear] = useState(false);
+  const [clearingHistory, setClearingHistory] = useState(false);
   const [input, setInput] = useState('');
   const [asking, setAsking] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [revisionChangedRev, setRevisionChangedRev] = useState<number | null>(null);
 
-  // Voice push-to-talk & Gemini TTS playback state
+  // Voice push-to-talk input state (speech playback / TTS has been removed)
   const [pttState, setPttState] = useState<'idle' | 'recording' | 'transcribing'>('idle');
-  const [audioState, setAudioState] = useState<{
-    messageId: string | null;
-    status: 'idle' | 'loading' | 'playing';
-  }>({ messageId: null, status: 'idle' });
 
   const launcherRef = useRef<HTMLButtonElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -106,39 +162,50 @@ export function AskLunaWidget({
   const chunksRef = useRef<Blob[]>([]);
   const pttTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const askAbortRef = useRef<AbortController | null>(null);
-  const ttsAbortRef = useRef<AbortController | null>(null);
-  const audioElRef = useRef<HTMLAudioElement | null>(null);
-  const audioUrlRef = useRef<string | null>(null);
+  const transcribeAbortRef = useRef<AbortController | null>(null);
   const mountedRef = useRef(true);
+  const activeTicketIdRef = useRef(ticket.ticketId);
+  const activeScopeKeyRef = useRef<string | null>(null);
+  const [coordinator] = useState(() => new TicketChatSessionCoordinator());
+
   const [trackedScope, setTrackedScope] = useState<{
+    scopeKey: string | null;
     ticketId: string;
     rev: number;
     updatedAt: string;
   }>({
+    scopeKey: currentScopeKey,
     ticketId: ticket.ticketId,
     rev: ticket.latestRevisionNumber,
     updatedAt: ticket.updatedAt,
   });
 
-  // React-idiomatic state reset on ticketId switch or in-place revision update
-  if (trackedScope.ticketId !== ticket.ticketId) {
+  // Reset UI state immediately when switching tickets or accounts
+  if (
+    trackedScope.ticketId !== ticket.ticketId ||
+    trackedScope.scopeKey !== currentScopeKey
+  ) {
     setTrackedScope({
+      scopeKey: currentScopeKey,
       ticketId: ticket.ticketId,
       rev: ticket.latestRevisionNumber,
       updatedAt: ticket.updatedAt,
     });
     setMessages([]);
+    setHistoryLoading(Boolean(currentScopeKey));
     setInput('');
     setAsking(false);
     setPttState('idle');
+    setConfirmingClear(false);
+    setClearingHistory(false);
     setErrorBanner(null);
     setRevisionChangedRev(null);
-    setAudioState({ messageId: null, status: 'idle' });
   } else if (
     trackedScope.rev !== ticket.latestRevisionNumber ||
     trackedScope.updatedAt !== ticket.updatedAt
   ) {
     setTrackedScope({
+      scopeKey: currentScopeKey,
       ticketId: ticket.ticketId,
       rev: ticket.latestRevisionNumber,
       updatedAt: ticket.updatedAt,
@@ -152,43 +219,6 @@ export function AskLunaWidget({
     () => buildTicketContextSummary(ticket, shopTimezone, locale),
     [ticket, shopTimezone, locale]
   );
-
-  const stopAudioHardwareOnly = useCallback(() => {
-    if (ttsAbortRef.current) {
-      ttsAbortRef.current.abort();
-      ttsAbortRef.current = null;
-    }
-    if (audioElRef.current) {
-      try {
-        audioElRef.current.pause();
-        audioElRef.current.currentTime = 0;
-        audioElRef.current.src = '';
-      } catch {
-        // Ignore audio teardown errors
-      }
-      audioElRef.current = null;
-    }
-    if (audioUrlRef.current) {
-      try {
-        URL.revokeObjectURL(audioUrlRef.current);
-      } catch {
-        // Ignore revoke errors
-      }
-      audioUrlRef.current = null;
-    }
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      try {
-        window.speechSynthesis.cancel();
-      } catch {
-        // Ignore synthesis cancel errors
-      }
-    }
-  }, []);
-
-  const stopAudioPlayback = useCallback(() => {
-    stopAudioHardwareOnly();
-    setAudioState({ messageId: null, status: 'idle' });
-  }, [stopAudioHardwareOnly]);
 
   const stopPttHardware = useCallback(() => {
     if (pttTimerRef.current) {
@@ -220,17 +250,124 @@ export function AskLunaWidget({
     releaseMic('ask-luna');
   }, [releaseMic]);
 
+  const closePanel = useCallback(() => {
+    setConfirmingClear(false);
+    setOpen(false);
+    window.setTimeout(() => {
+      launcherRef.current?.focus();
+    }, 0);
+  }, []);
+
+  // Load persisted ticket-specific chat history on mount, reload, or ticket/account switch
+  useEffect(() => {
+    activeTicketIdRef.current = ticket.ticketId;
+    activeScopeKeyRef.current = currentScopeKey;
+
+    if (!chatScopeContext || !currentScopeKey) {
+      return;
+    }
+
+    let cancelled = false;
+
+    coordinator
+      .activateAndLoad(chatScopeContext)
+      .then((res) => {
+        if (
+          cancelled ||
+          !mountedRef.current ||
+          activeScopeKeyRef.current !== res.scopeKey
+        ) {
+          return;
+        }
+        setMessages(
+          res.messages.map((m) => toUiChatMessage(m, ticket)).slice(-MAX_STORED_MESSAGES)
+        );
+        setHistoryLoading(false);
+      })
+      .catch(() => {
+        if (cancelled || !mountedRef.current) return;
+        setHistoryLoading(false);
+        setErrorBanner(t('assistant.historyError'));
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [chatScopeContext, coordinator, currentScopeKey, ticket, t]);
+
+  // Clear in-memory chat state if sign-out or account switch occurs
+  useEffect(() => {
+    return subscribeOfflineSessionWipe((event) => {
+      if (event.type === 'SIGN_OUT' || event.type === 'ACCOUNT_SWITCH') {
+        askAbortRef.current?.abort();
+        askAbortRef.current = null;
+        transcribeAbortRef.current?.abort();
+        transcribeAbortRef.current = null;
+        stopPttHardware();
+        setPttState('idle');
+        setMessages([]);
+        setConfirmingClear(false);
+        setAsking(false);
+        setErrorBanner(null);
+      }
+    });
+  }, [stopPttHardware]);
+
+  // Synchronize ticket chat history across multiple open tabs for the same ticket
+  useEffect(() => {
+    if (typeof window === 'undefined' || !chatScopeContext) return;
+    let targetStorageKey = '';
+    try {
+      targetStorageKey = resolveAuthorizedChatScope(chatScopeContext).localStorageKey;
+    } catch {
+      return;
+    }
+
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== targetStorageKey) return;
+      try {
+        const synced = coordinator.applyExternalStorageSync(chatScopeContext, event.newValue);
+        if (synced.cleared) {
+          askAbortRef.current?.abort();
+          askAbortRef.current = null;
+          transcribeAbortRef.current?.abort();
+          transcribeAbortRef.current = null;
+          stopPttHardware();
+          setPttState('idle');
+          setAsking(false);
+          setConfirmingClear(false);
+          setMessages([]);
+        } else {
+          setMessages(
+            synced.messages
+              .map((m) => toUiChatMessage(m, ticket))
+              .slice(-MAX_STORED_MESSAGES)
+          );
+        }
+      } catch {
+        // Ignore cross-tab sync errors
+      }
+    };
+
+    window.addEventListener('storage', onStorage);
+    return () => {
+      window.removeEventListener('storage', onStorage);
+    };
+  }, [chatScopeContext, coordinator, ticket, stopPttHardware]);
+
   // Cleanup hardware & in-flight requests on unmount or ticketId change
   useEffect(() => {
     mountedRef.current = true;
+    activeTicketIdRef.current = ticket.ticketId;
     return () => {
       mountedRef.current = false;
       askAbortRef.current?.abort();
       askAbortRef.current = null;
-      stopAudioHardwareOnly();
+      transcribeAbortRef.current?.abort();
+      transcribeAbortRef.current = null;
       stopPttHardware();
     };
-  }, [ticket.ticketId, stopAudioHardwareOnly, stopPttHardware]);
+  }, [ticket.ticketId, stopPttHardware]);
 
   // Escape key & focus management when panel opens
   useEffect(() => {
@@ -242,9 +379,11 @@ export function AskLunaWidget({
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault();
-        stopAudioPlayback();
-        setOpen(false);
-        launcherRef.current?.focus();
+        if (confirmingClear) {
+          setConfirmingClear(false);
+          return;
+        }
+        closePanel();
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -252,7 +391,7 @@ export function AskLunaWidget({
       window.clearTimeout(focusTimer);
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [open, stopAudioPlayback]);
+  }, [open, confirmingClear, closePanel]);
 
   // Auto-scroll chat log when messages update
   useEffect(() => {
@@ -264,18 +403,34 @@ export function AskLunaWidget({
   const submitQuestion = useCallback(
     async (rawQuestion: string) => {
       const question = rawQuestion.trim();
-      if (!question || asking) return;
+      if (!question || asking || historyLoading || clearingHistory || !chatScopeContext) return;
 
       setErrorBanner(null);
       setRevisionChangedRev(null);
-      stopAudioPlayback();
+      setConfirmingClear(false);
       setInput('');
 
-      const userMsg: ChatMessage = {
-        id: makeMsgId(),
+      const turnHandle = coordinator.beginTurn(chatScopeContext);
+      const baseSeq = coordinator.nextSequence(chatScopeContext);
+      const nowIso = new Date().toISOString();
+
+      const persistedUserMsg: PersistedAssistantMessage = {
+        messageId: makeMsgId(),
+        ticketId: ticket.ticketId,
+        shopId: turnHandle.shopId,
         role: 'user',
         text: question,
+        ticketNumber: ticket.ticketNumber,
+        revisionNumber: ticket.latestRevisionNumber,
+        sequence: baseSeq,
+        createdAt: nowIso,
       };
+      const userMsg = toUiChatMessage(persistedUserMsg, ticket);
+
+      const priorHistory = messages.slice(-6).map((m) => ({
+        role: m.role,
+        text: m.text.slice(0, 300),
+      }));
 
       // Guest mode: safe local-only deterministic checks on this opened local/sample ticket (ZERO cloud calls)
       if (isGuestMode) {
@@ -284,28 +439,44 @@ export function AskLunaWidget({
           ticket,
           timezone: shopTimezone,
           locale,
+          history: priorHistory,
         });
-        const assistantMsg: ChatMessage = {
-          id: makeMsgId(),
+        const persistedAssistantMsg: PersistedAssistantMessage = {
+          messageId: makeMsgId(),
+          ticketId: ticket.ticketId,
+          shopId: turnHandle.shopId,
           role: 'assistant',
           text: localReply.answer,
           provenance: localReply.provenance,
-          ticketRef: localReply.ticketRef,
+          ticketNumber: ticket.ticketNumber,
+          revisionNumber: ticket.latestRevisionNumber,
+          sequence: baseSeq + 1,
+          createdAt: new Date().toISOString(),
         };
-        setMessages((prev) => [...prev, userMsg, assistantMsg].slice(-MAX_STORED_MESSAGES));
+        const commitRes = await coordinator.commitTurn(chatScopeContext, turnHandle, [
+          persistedUserMsg,
+          persistedAssistantMsg,
+        ]);
+        if (
+          mountedRef.current &&
+          commitRes.committed &&
+          activeScopeKeyRef.current === turnHandle.scopeKey
+        ) {
+          setMessages(
+            commitRes.messages
+              .map((m) => toUiChatMessage(m, ticket))
+              .slice(-MAX_STORED_MESSAGES)
+          );
+        }
         return;
       }
 
       if (!isSignedInOwner || !firebaseUser || !shop) return;
       if (!effectiveOnline) {
+        setInput(question);
         setErrorBanner(t('assistant.offlineNotice'));
         return;
       }
-
-      const priorHistory = messages.slice(-6).map((m) => ({
-        role: m.role,
-        text: m.text.slice(0, 300),
-      }));
 
       setMessages((prev) => [...prev, userMsg].slice(-MAX_STORED_MESSAGES));
       setAsking(true);
@@ -349,22 +520,62 @@ export function AskLunaWidget({
           throw new Error(parsed.message);
         }
 
-        if (!mountedRef.current || controller.signal.aborted) return;
+        if (
+          !mountedRef.current ||
+          controller.signal.aborted ||
+          activeTicketIdRef.current !== activeTicketId ||
+          activeScopeKeyRef.current !== turnHandle.scopeKey ||
+          coordinator.getEpoch(turnHandle.scopeKey) !== turnHandle.epoch
+        ) {
+          return;
+        }
 
         const data = parsed.data;
-        const assistantMsg: ChatMessage = {
-          id: makeMsgId(),
+        const persistedAssistantMsg: PersistedAssistantMessage = {
+          messageId: makeMsgId(),
+          ticketId: ticket.ticketId,
+          shopId: turnHandle.shopId,
           role: 'assistant',
           text: data.answer,
-          provenance: data.provenance,
-          ticketRef: data.ticketRef,
-          notice: data.notice,
+          ...(data.provenance ? { provenance: data.provenance } : {}),
+          ...(data.notice ? { notice: data.notice } : {}),
+          ticketNumber: ticket.ticketNumber,
+          revisionNumber: ticket.latestRevisionNumber,
+          sequence: baseSeq + 1,
+          createdAt: new Date().toISOString(),
         };
 
-        setMessages((prev) => [...prev, assistantMsg].slice(-MAX_STORED_MESSAGES));
+        const commitRes = await coordinator.commitTurn(chatScopeContext, turnHandle, [
+          persistedUserMsg,
+          persistedAssistantMsg,
+        ]);
+
+        if (
+          !mountedRef.current ||
+          !commitRes.committed ||
+          activeScopeKeyRef.current !== turnHandle.scopeKey
+        ) {
+          return;
+        }
+
+        setMessages(
+          commitRes.messages
+            .map((m) => toUiChatMessage(m, ticket))
+            .slice(-MAX_STORED_MESSAGES)
+        );
       } catch (err) {
         if (err instanceof Error && err.name === 'AbortError') return;
-        if (!mountedRef.current) return;
+        if (
+          !mountedRef.current ||
+          activeTicketIdRef.current !== activeTicketId ||
+          activeScopeKeyRef.current !== turnHandle.scopeKey ||
+          coordinator.getEpoch(turnHandle.scopeKey) !== turnHandle.epoch
+        ) {
+          return;
+        }
+        // Roll back the uncommitted optimistic user bubble and restore the typed question for easy retry
+        setMessages((prev) => prev.filter((m) => m.id !== userMsg.id));
+        setInput((curr) => curr || question);
         setErrorBanner(
           err instanceof Error && err.message ? err.message : t('assistant.errorGeneric')
         );
@@ -377,7 +588,10 @@ export function AskLunaWidget({
     },
     [
       asking,
-      stopAudioPlayback,
+      historyLoading,
+      clearingHistory,
+      chatScopeContext,
+      coordinator,
       isGuestMode,
       ticket,
       shopTimezone,
@@ -393,9 +607,16 @@ export function AskLunaWidget({
 
   const transcribeAndAsk = useCallback(
     async (blob: Blob, mimeType: string) => {
-      if (isGuest || !isSignedInOwner || !firebaseUser) return;
+      if (isGuest || !isSignedInOwner || !firebaseUser || !chatScopeContext) return;
       setPttState('transcribing');
       setErrorBanner(null);
+
+      const pttTurnHandle = coordinator.beginTurn(chatScopeContext);
+
+      transcribeAbortRef.current?.abort();
+      const controller = new AbortController();
+      transcribeAbortRef.current = controller;
+      const activeTicketId = ticket.ticketId;
 
       try {
         const sendTranscribe = async (forceRefresh: boolean) => {
@@ -409,6 +630,7 @@ export function AskLunaWidget({
             method: 'POST',
             credentials: 'same-origin',
             cache: 'no-store',
+            signal: controller.signal,
             headers: {
               Accept: 'application/json',
               Authorization: `Bearer ${idToken}`,
@@ -425,22 +647,52 @@ export function AskLunaWidget({
         if (!parsed.ok) {
           throw new Error(parsed.message);
         }
-        if (!mountedRef.current) return;
+        if (
+          !mountedRef.current ||
+          controller.signal.aborted ||
+          activeTicketIdRef.current !== activeTicketId ||
+          activeScopeKeyRef.current !== pttTurnHandle.scopeKey ||
+          coordinator.getEpoch(pttTurnHandle.scopeKey) !== pttTurnHandle.epoch
+        ) {
+          return;
+        }
         setPttState('idle');
         await submitQuestion(parsed.transcript);
       } catch (err) {
-        if (!mountedRef.current) return;
+        if (err instanceof Error && err.name === 'AbortError') return;
+        if (
+          !mountedRef.current ||
+          activeTicketIdRef.current !== activeTicketId ||
+          activeScopeKeyRef.current !== pttTurnHandle.scopeKey ||
+          coordinator.getEpoch(pttTurnHandle.scopeKey) !== pttTurnHandle.epoch
+        ) {
+          return;
+        }
         setPttState('idle');
         setErrorBanner(
           err instanceof Error && err.message ? err.message : t('assistant.errorGeneric')
         );
+      } finally {
+        if (mountedRef.current && transcribeAbortRef.current === controller) {
+          transcribeAbortRef.current = null;
+        }
       }
     },
-    [isGuest, isSignedInOwner, firebaseUser, locale, submitQuestion, t]
+    [
+      isGuest,
+      isSignedInOwner,
+      firebaseUser,
+      chatScopeContext,
+      coordinator,
+      locale,
+      submitQuestion,
+      t,
+      ticket.ticketId,
+    ]
   );
 
   const handleTogglePtt = async () => {
-    if (isGuestMode) return;
+    if (isGuestMode || historyLoading || clearingHistory) return;
     if (!effectiveOnline) {
       setErrorBanner(t('assistant.offlineNotice'));
       return;
@@ -479,7 +731,6 @@ export function AskLunaWidget({
     }
 
     setErrorBanner(null);
-    stopAudioPlayback();
 
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
@@ -540,118 +791,42 @@ export function AskLunaWidget({
     }
   };
 
-  /**
-   * User-initiated audio playback via authenticated Gemini TTS (`gemini-3.8-flash-tts`).
-   * Never autoplays; revokes object URLs and aborts cleanly on stop/switch/unmount.
-   */
-  const handleToggleListen = useCallback(
-    async (msg: ChatMessage) => {
-      if (!isSignedInOwner || !firebaseUser) return;
+  const handleRequestClearChat = () => {
+    if (historyLoading || clearingHistory) return;
+    setErrorBanner(null);
+    setConfirmingClear(true);
+  };
 
-      if (audioState.messageId === msg.id && audioState.status !== 'idle') {
-        stopAudioPlayback();
-        return;
-      }
+  const handleConfirmClearChat = async () => {
+    if (!chatScopeContext || clearingHistory) return;
+    setClearingHistory(true);
+    setErrorBanner(null);
 
-      if (!effectiveOnline) {
-        setErrorBanner(t('assistant.offlineNotice'));
-        return;
-      }
-
-      stopAudioPlayback();
-      setErrorBanner(null);
-
-      const controller = new AbortController();
-      ttsAbortRef.current = controller;
-      setAudioState({ messageId: msg.id, status: 'loading' });
-
-      try {
-        const sendTts = async (forceRefresh: boolean) => {
-          const idToken = await firebaseUser.getIdToken(forceRefresh);
-          return fetch('/api/assistant/tts', {
-            method: 'POST',
-            credentials: 'same-origin',
-            cache: 'no-store',
-            signal: controller.signal,
-            headers: {
-              Accept: 'audio/wav, application/json',
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${idToken}`,
-            },
-            body: JSON.stringify({
-              text: msg.text.slice(0, 500),
-              locale,
-            }),
-          });
-        };
-
-        let res = await sendTts(false);
-        if (res.status === 401) {
-          res = await sendTts(true);
-        }
-
-        const parsed = await parseTtsAudioResponse(res, locale);
-        if (!parsed.ok) {
-          throw new Error(parsed.message);
-        }
-
-        if (!mountedRef.current || controller.signal.aborted) return;
-
-        const objectUrl = URL.createObjectURL(parsed.blob);
-        audioUrlRef.current = objectUrl;
-        const audio = new Audio(objectUrl);
-        audioElRef.current = audio;
-
-        audio.onended = () => {
-          if (mountedRef.current) {
-            stopAudioPlayback();
-          }
-        };
-        audio.onerror = () => {
-          if (mountedRef.current) {
-            stopAudioPlayback();
-            setErrorBanner(
-              locale === 'ta-IN'
-                ? 'உலாவியில் இந்தக் குரல் ஒலியை இயக்க முடியவில்லை.'
-                : 'Could not play the audio clip in this browser.'
-            );
-          }
-        };
-
-        setAudioState({ messageId: msg.id, status: 'playing' });
-        await audio.play();
-      } catch (err) {
-        if (err instanceof Error && err.name === 'AbortError') return;
-        if (!mountedRef.current) return;
-        stopAudioPlayback();
-        setErrorBanner(
-          err instanceof Error && err.message
-            ? err.message
-            : locale === 'ta-IN'
-              ? 'குரல் ஒலியை உருவாக்க முடியவில்லை.'
-              : 'Could not generate audio playback right now.'
-        );
-      }
-    },
-    [
-      isSignedInOwner,
-      firebaseUser,
-      audioState.messageId,
-      audioState.status,
-      stopAudioPlayback,
-      effectiveOnline,
-      t,
-      locale,
-    ]
-  );
-
-  const handleClearChat = () => {
+    // Abort in-flight requests and stop active voice recording immediately, bumping epoch so late replies are dropped
     askAbortRef.current?.abort();
     askAbortRef.current = null;
-    stopAudioPlayback();
+    transcribeAbortRef.current?.abort();
+    transcribeAbortRef.current = null;
+    stopPttHardware();
+    setPttState('idle');
+    setAsking(false);
     setMessages([]);
-    setErrorBanner(null);
     setRevisionChangedRev(null);
+
+    try {
+      await coordinator.clearHistory(chatScopeContext);
+      if (mountedRef.current) {
+        setConfirmingClear(false);
+      }
+    } catch {
+      if (mountedRef.current) {
+        setErrorBanner(t('assistant.clearError'));
+      }
+    } finally {
+      if (mountedRef.current) {
+        setClearingHistory(false);
+      }
+    }
   };
 
   const suggestedPrompts = useMemo(
@@ -665,6 +840,18 @@ export function AskLunaWidget({
   );
 
   if (!isSignedInOwner && !isGuestMode) {
+    if (status === 'loading') {
+      return (
+        <div
+          role="status"
+          aria-busy="true"
+          className="fixed right-[max(1rem,env(safe-area-inset-right))] bottom-[max(1rem,env(safe-area-inset-bottom))] sm:right-5 sm:bottom-5 z-40 inline-flex items-center gap-2 rounded-full border-[1.5px] border-[var(--fx-ink)]/60 bg-[var(--fx-cream-card)] px-3.5 py-2.5 text-xs font-bold text-[var(--fx-ink-muted)] fx-editorial-shadow-xs"
+        >
+          <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--fx-ink)]" aria-hidden="true" />
+          <span>Ask Luna · {ticket.ticketNumber}</span>
+        </div>
+      );
+    }
     return null;
   }
 
@@ -672,74 +859,61 @@ export function AskLunaWidget({
 
   return (
     <>
-      {/* Inline, accessible compact ticket assistant strip (never overlaps mobile ticket actions) */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-[12px] border-[1.5px] border-[var(--fx-ink)]/85 bg-[var(--fx-cream-card)] px-4 py-3 fx-editorial-shadow-xs">
-        <div className="min-w-0 flex-1 space-y-0.5">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="inline-flex items-center gap-1.5 text-xs font-extrabold text-[var(--fx-ink)]">
-              <Sparkles className="h-3.5 w-3.5 text-[var(--fx-ink)]" aria-hidden="true" />
-              <span>{t('assistant.title')}</span>
-            </span>
-            <span className="rounded-[5px] border border-[var(--fx-ink)]/25 bg-[var(--fx-cream)] px-1.5 py-0.5 font-mono text-[11px] font-bold tabular-nums text-[var(--fx-ink)]">
-              {ticket.ticketNumber} · Rev #{ticket.latestRevisionNumber}
-            </span>
-            {isGuestMode && (
-              <span className="rounded-[5px] border border-[var(--fx-ink)]/30 bg-[var(--fx-gold)]/45 px-1.5 py-0.5 text-[10px] font-bold text-[var(--fx-ink)]">
-                {t('assistant.guestBadge')}
-              </span>
-            )}
-          </div>
-          <p className="truncate text-xs text-[var(--fx-ink-muted)]">
-            {ticketSummary.garment} · {ticketSummary.measurementDisplay} · {t('assistant.summaryDue')}:{' '}
-            <strong className="font-semibold text-[var(--fx-ink)]">
-              {ticketSummary.dueDateDisplay}
-            </strong>
-          </p>
-        </div>
+      {/* Fixed bottom-right floating Ask Luna button (ticket pages only; hidden on mobile while sheet is open) */}
+      <button
+        ref={launcherRef}
+        type="button"
+        onClick={() => (open ? closePanel() : setOpen(true))}
+        aria-expanded={open}
+        aria-controls="ask-luna-panel"
+        aria-label={open ? t('assistant.closeAria') : t('assistant.launcherAria')}
+        className={`fx-focus fixed right-[max(1rem,env(safe-area-inset-right))] bottom-[max(1rem,env(safe-area-inset-bottom))] sm:right-5 sm:bottom-5 z-40 min-h-[46px] items-center gap-2 rounded-full border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-ink)] px-4 py-2 text-xs sm:text-sm font-bold text-[var(--fx-cream)] fx-editorial-shadow-sm transition-transform duration-150 hover:-translate-y-0.5 hover:bg-[#2A2724] hover:shadow-[3px_3px_0_0_var(--fx-gold)] active:translate-y-0 ${
+          open ? 'hidden sm:inline-flex' : 'inline-flex'
+        }`}
+      >
+        <Sparkles className="h-4 w-4 shrink-0 text-[var(--fx-gold)]" aria-hidden="true" />
+        <span className="whitespace-nowrap">Ask Luna</span>
+        <span className="rounded-[5px] border border-[var(--fx-cream)]/25 bg-[var(--fx-cream)]/15 px-1.5 py-0.5 font-mono text-[10px] font-bold tabular-nums text-[var(--fx-gold)]">
+          {ticket.ticketNumber}
+        </span>
+        {open && <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--fx-cream)]/80" aria-hidden="true" />}
+      </button>
 
-        <button
-          ref={launcherRef}
-          type="button"
-          onClick={() => setOpen(true)}
-          aria-expanded={open}
-          aria-label={t('assistant.launcherAria')}
-          className="fx-focus inline-flex min-h-[42px] shrink-0 items-center gap-2 rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-ink)] px-4 py-2 text-xs sm:text-sm font-bold text-[var(--fx-cream)] transition-transform duration-150 hover:-translate-y-0.5 hover:bg-[#2A2724] hover:shadow-[3px_3px_0_0_var(--fx-gold)] active:translate-y-0"
-        >
-          <Sparkles className="h-3.5 w-3.5 shrink-0 text-[var(--fx-gold)]" aria-hidden="true" />
-          <span className="whitespace-nowrap">{t('assistant.launcherLabel')}</span>
-        </button>
-      </div>
-
-      {/* Responsive ticket-scoped drawer: docked right panel on desktop, safe-area sheet on mobile */}
+      {/* Anchored right-side ticket chatbot panel (desktop) / safe-area bottom sheet (mobile) */}
       {open && (
         <>
           <div
             aria-hidden="true"
-            onClick={() => {
-              stopAudioPlayback();
-              setOpen(false);
-              launcherRef.current?.focus();
-            }}
+            onClick={closePanel}
             className="fixed inset-0 z-40 bg-black/35 sm:hidden"
           />
 
           <aside
+            id="ask-luna-panel"
             role="dialog"
             aria-modal="false"
             aria-labelledby="ask-luna-heading"
-            className="fixed inset-x-0 bottom-0 z-50 flex max-h-[80dvh] flex-col rounded-t-[16px] border-t-[1.5px] border-x-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-cream-card)] pb-[env(safe-area-inset-bottom)] fx-editorial-shadow sm:inset-x-auto sm:right-5 sm:bottom-5 sm:h-[min(640px,calc(100dvh-5.5rem))] sm:w-[416px] sm:max-w-[calc(100vw-2.5rem)] sm:rounded-[14px] sm:border-[1.5px] sm:pb-0"
+            className="fixed inset-x-0 bottom-0 z-50 flex max-h-[75dvh] flex-col rounded-t-[16px] border-t-[1.5px] border-x-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-cream-card)] pb-[env(safe-area-inset-bottom)] fx-editorial-shadow sm:inset-x-auto sm:right-5 sm:bottom-[4.85rem] sm:h-[min(580px,calc(100dvh-6.25rem))] sm:w-[400px] sm:max-w-[calc(100vw-2.5rem)] sm:rounded-[14px] sm:border-[1.5px] sm:pb-0"
           >
             {/* Header */}
             <div className="flex items-center justify-between gap-2 border-b border-[var(--fx-ink-line)] bg-[var(--fx-cream)] px-4 py-3 rounded-t-[14px]">
               <div className="min-w-0">
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
                   <Sparkles className="h-4 w-4 shrink-0 text-[var(--fx-ink)]" aria-hidden="true" />
                   <h2
                     id="ask-luna-heading"
                     className="text-sm font-extrabold tracking-[-0.01em] text-[var(--fx-ink)] truncate"
                   >
-                    {t('assistant.title')}
+                    Ask Luna
                   </h2>
+                  <span className="rounded-[5px] border border-[var(--fx-ink)]/25 bg-[var(--fx-lilac)]/55 px-1.5 py-0.5 font-mono text-[11px] font-bold tabular-nums text-[var(--fx-ink)]">
+                    {ticket.ticketNumber}
+                  </span>
+                  {isGuestMode && (
+                    <span className="rounded-[5px] border border-[var(--fx-ink)]/30 bg-[var(--fx-gold)]/45 px-1.5 py-0.5 text-[10px] font-bold text-[var(--fx-ink)]">
+                      {t('assistant.guestBadge')}
+                    </span>
+                  )}
                 </div>
                 <p className="text-[11px] font-semibold tabular-nums text-[var(--fx-ink-muted)] truncate">
                   {t('assistant.subtitle', {
@@ -750,31 +924,75 @@ export function AskLunaWidget({
               </div>
 
               <div className="flex shrink-0 items-center gap-1">
-                {messages.length > 0 && (
+                {messages.length > 0 && !confirmingClear && (
                   <button
                     type="button"
-                    onClick={handleClearChat}
+                    data-testid="ask-luna-clear-trigger"
+                    onClick={handleRequestClearChat}
                     title={t('assistant.clearChat')}
                     aria-label={t('assistant.clearChat')}
-                    className="fx-focus inline-flex h-9 w-9 items-center justify-center rounded-[7px] text-[var(--fx-ink-muted)] hover:bg-[var(--fx-cream-card)] hover:text-[var(--fx-ink)]"
+                    className="fx-focus inline-flex h-9 items-center gap-1 rounded-[7px] border border-[var(--fx-ink)]/20 bg-[var(--fx-cream-card)] px-2 text-xs font-bold text-[var(--fx-ink-muted)] hover:border-[var(--fx-ink)] hover:text-[var(--fx-ink)]"
                   >
-                    <Trash2 className="h-4 w-4" aria-hidden="true" />
+                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span className="sr-only sm:not-sr-only">{t('assistant.clearChat')}</span>
                   </button>
                 )}
                 <button
                   type="button"
-                  onClick={() => {
-                    stopAudioPlayback();
-                    setOpen(false);
-                    launcherRef.current?.focus();
-                  }}
+                  onClick={closePanel}
+                  title={t('assistant.closeAria')}
                   aria-label={t('assistant.closeAria')}
-                  className="fx-focus inline-flex h-9 w-9 items-center justify-center rounded-[7px] text-[var(--fx-ink)] hover:bg-[var(--fx-lilac)]/50"
+                  className="fx-focus inline-flex h-9 items-center gap-1 rounded-[7px] border border-[var(--fx-ink)]/25 bg-[var(--fx-cream-card)] px-2 text-xs font-bold text-[var(--fx-ink)] hover:border-[var(--fx-ink)] hover:bg-[var(--fx-lilac)]/50"
                 >
                   <X className="h-4 w-4" aria-hidden="true" />
+                  <span className="sr-only sm:not-sr-only">{t('common.close')}</span>
                 </button>
               </div>
             </div>
+
+            {/* Clear History Confirmation Step */}
+            {confirmingClear && (
+              <div
+                role="alertdialog"
+                aria-label={t('assistant.clearChat')}
+                data-testid="ask-luna-clear-confirm-bar"
+                className="border-b border-[var(--fx-ink)] bg-[#FFF5F4] px-4 py-2.5 text-xs"
+              >
+                <p className="font-bold text-[var(--fx-ink)] leading-snug">
+                  {t('assistant.clearConfirmPrompt', { ticketNumber: ticket.ticketNumber })}
+                </p>
+                <div className="mt-2 flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    data-testid="ask-luna-clear-confirm-cancel"
+                    disabled={clearingHistory}
+                    onClick={() => setConfirmingClear(false)}
+                    className="fx-focus inline-flex min-h-[32px] items-center rounded-[7px] border border-[var(--fx-ink)]/35 bg-white px-2.5 py-1 text-[11px] font-bold text-[var(--fx-ink)] hover:border-[var(--fx-ink)] disabled:opacity-50"
+                  >
+                    {t('assistant.clearConfirmCancel')}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="ask-luna-clear-confirm-yes"
+                    disabled={clearingHistory}
+                    onClick={() => void handleConfirmClearChat()}
+                    className="fx-focus inline-flex min-h-[32px] items-center gap-1 rounded-[7px] border border-red-900 bg-red-800 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-red-900 disabled:opacity-50"
+                  >
+                    {clearingHistory ? (
+                      <>
+                        <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                        <span>{t('assistant.clearingHistory')}</span>
+                      </>
+                    ) : (
+                      <>
+                        <Trash2 className="h-3 w-3" aria-hidden="true" />
+                        <span>{t('assistant.clearConfirmYes')}</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+            )}
 
             {/* Guest mode honest local-only banner (zero cloud calls) */}
             {isGuestMode && (
@@ -914,8 +1132,17 @@ export function AskLunaWidget({
             </div>
 
             {/* Chat body */}
-            <div className="flex-1 overflow-y-auto px-4 py-3.5 space-y-3.5">
-              {messages.length === 0 ? (
+            <div className="min-h-0 flex-1 overflow-y-auto px-4 py-3.5 space-y-3.5">
+              {historyLoading ? (
+                <div
+                  role="status"
+                  aria-busy="true"
+                  className="inline-flex items-center gap-2 rounded-[8px] border border-[var(--fx-ink-line)] bg-[var(--fx-cream)] px-3 py-2 text-xs font-semibold text-[var(--fx-ink-muted)]"
+                >
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--fx-ink)]" aria-hidden="true" />
+                  <span>{t('assistant.loadingHistory', { ticketNumber: ticket.ticketNumber })}</span>
+                </div>
+              ) : messages.length === 0 ? (
                 <div className="space-y-3">
                   <div className="rounded-[10px] border border-[var(--fx-ink-line)] bg-[var(--fx-cream)] p-3">
                     <p className="text-sm font-bold text-[var(--fx-ink)]">
@@ -931,7 +1158,7 @@ export function AskLunaWidget({
                       <button
                         key={prompt}
                         type="button"
-                        disabled={(!isGuestMode && !effectiveOnline) || asking}
+                        disabled={(!isGuestMode && !effectiveOnline) || asking || historyLoading || clearingHistory}
                         onClick={() => void submitQuestion(prompt)}
                         className="fx-focus flex min-h-[38px] w-full items-center justify-between gap-2 rounded-[8px] border border-[var(--fx-ink)]/25 bg-[var(--fx-cream-card)] px-3 py-2 text-left text-xs font-semibold text-[var(--fx-ink)] transition-colors duration-150 hover:border-[var(--fx-ink)] hover:bg-[var(--fx-lilac)]/35 disabled:opacity-50"
                       >
@@ -945,13 +1172,13 @@ export function AskLunaWidget({
                   </div>
                 </div>
               ) : (
-                messages.map((msg) => {
-                  const isThisAudioLoading =
-                    audioState.messageId === msg.id && audioState.status === 'loading';
-                  const isThisAudioPlaying =
-                    audioState.messageId === msg.id && audioState.status === 'playing';
-
-                  return (
+                <>
+                  <p className="text-[11px] font-semibold text-[var(--fx-ink-muted)]">
+                    {isGuestMode
+                      ? t('assistant.historySavedGuest', { ticketNumber: ticket.ticketNumber })
+                      : t('assistant.historySavedCloud', { ticketNumber: ticket.ticketNumber })}
+                  </p>
+                  {messages.map((msg) => (
                     <div
                       key={msg.id}
                       className={`flex flex-col ${
@@ -974,40 +1201,14 @@ export function AskLunaWidget({
                         )}
                       </div>
 
-                      {msg.role === 'assistant' && (
+                      {msg.role === 'assistant' && msg.provenance && (
                         <div className="mt-1 flex flex-wrap items-center gap-2 px-0.5 text-[11px] text-[var(--fx-ink-muted)]">
-                          {msg.provenance && <span>{msg.provenance}</span>}
-                          {isSignedInOwner && (
-                            <button
-                              type="button"
-                              disabled={!effectiveOnline && !isThisAudioPlaying && !isThisAudioLoading}
-                              onClick={() => void handleToggleListen(msg)}
-                              aria-pressed={isThisAudioPlaying || isThisAudioLoading}
-                              className="fx-focus inline-flex items-center gap-1 rounded-[5px] border border-[var(--fx-ink)]/20 bg-[var(--fx-cream)] px-2 py-0.5 font-semibold text-[var(--fx-ink)] hover:border-[var(--fx-ink)] hover:bg-[var(--fx-lilac)]/35 disabled:opacity-45"
-                            >
-                              {isThisAudioLoading ? (
-                                <>
-                                  <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
-                                  <span>{t('assistant.loadingAudio')}</span>
-                                </>
-                              ) : isThisAudioPlaying ? (
-                                <>
-                                  <VolumeX className="h-3 w-3" aria-hidden="true" />
-                                  <span>{t('assistant.stopReading')}</span>
-                                </>
-                              ) : (
-                                <>
-                                  <Volume2 className="h-3 w-3" aria-hidden="true" />
-                                  <span>{t('assistant.readAloud')}</span>
-                                </>
-                              )}
-                            </button>
-                          )}
+                          <span>{msg.provenance}</span>
                         </div>
                       )}
                     </div>
-                  );
-                })
+                  ))}
+                </>
               )}
 
               {asking && (
@@ -1058,7 +1259,12 @@ export function AskLunaWidget({
                   <button
                     type="button"
                     disabled={
-                      !effectiveOnline || asking || pttState === 'transcribing' || micLockedByOther
+                      !effectiveOnline ||
+                      asking ||
+                      historyLoading ||
+                      clearingHistory ||
+                      pttState === 'transcribing' ||
+                      micLockedByOther
                     }
                     onClick={() => void handleTogglePtt()}
                     aria-label={
@@ -1088,7 +1294,7 @@ export function AskLunaWidget({
                   type="text"
                   value={input}
                   onChange={(e) => setInput(e.target.value)}
-                  disabled={(!isGuestMode && !effectiveOnline) || asking}
+                  disabled={(!isGuestMode && !effectiveOnline) || asking || historyLoading || clearingHistory}
                   maxLength={500}
                   placeholder={t('assistant.inputPlaceholder')}
                   aria-label={t('assistant.inputAria')}
@@ -1097,9 +1303,15 @@ export function AskLunaWidget({
 
                 <button
                   type="submit"
-                  disabled={(!isGuestMode && !effectiveOnline) || asking || !input.trim()}
+                  disabled={
+                    (!isGuestMode && !effectiveOnline) ||
+                    asking ||
+                    historyLoading ||
+                    clearingHistory ||
+                    !input.trim()
+                  }
                   aria-label={t('assistant.sendAria')}
-                  className="fx-focus inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-ink)] text-[var(--fx-cream)] transition-colors duration-150 hover:bg-[#2A2724] disabled:opacity-45"
+                  className="fx-focus inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-[8px] border border-[var(--fx-ink)] bg-[var(--fx-ink)] text-[var(--fx-cream)] transition-colors duration-150 hover:bg-[#2A2724] disabled:opacity-45"
                 >
                   <Send className="h-4 w-4" aria-hidden="true" />
                 </button>

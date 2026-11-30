@@ -2,7 +2,7 @@
 
 import React, { useEffect, useState } from 'react';
 import Link from 'next/link';
-import { RefreshCw, WifiOff } from 'lucide-react';
+import { FileDown, RefreshCw, WifiOff } from 'lucide-react';
 import { useLocale } from '@/components/LocaleProvider';
 import { LanguageSwitcher } from '@/components/LanguageSwitcher';
 import { useOnlineStatus } from '@/lib/use-online-status';
@@ -14,6 +14,7 @@ import {
   subscribeOfflineSessionWipe,
   type OfflineQueueSnapshot,
 } from '@/lib/offline-queue-db';
+import { downloadOfflineQueuePdf } from '@/lib/offline-pdf-export';
 import type { TicketStatus } from '@/lib/types';
 
 function statusBadgeClass(status: TicketStatus): string {
@@ -32,11 +33,13 @@ function statusBadgeClass(status: TicketStatus): string {
 }
 
 export default function OfflineDashboardPage() {
-  const { t, formatTime, formatPickupDeadline, formatStatus } = useLocale();
+  const { locale, t, formatTime, formatPickupDeadline, formatStatus } = useLocale();
   const isOnline = useOnlineStatus();
 
   const [snapshot, setSnapshot] = useState<OfflineQueueSnapshot | null>(null);
   const [state, setState] = useState<'loading' | 'ready' | 'no-opt-in' | 'no-snapshot' | 'unsupported'>('loading');
+  const [exportingPdf, setExportingPdf] = useState(false);
+  const [pdfFeedback, setPdfFeedback] = useState<{ kind: 'success' | 'error'; message: string } | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -70,6 +73,7 @@ export default function OfflineDashboardPage() {
     const unsubscribe = subscribeOfflineSessionWipe(() => {
       if (!active) return;
       setSnapshot(null);
+      setPdfFeedback(null);
       setState('no-opt-in');
     });
 
@@ -82,6 +86,31 @@ export default function OfflineDashboardPage() {
   // Automatically offer or navigate back when online
   const handleReconnect = () => {
     window.location.href = '/dashboard';
+  };
+
+  const handleExportPdf = async () => {
+    if (!snapshot || exportingPdf) return;
+    setExportingPdf(true);
+    setPdfFeedback(null);
+    try {
+      const syncedTimeLabel = formatTime(snapshot.syncedAt, snapshot.timezone);
+      const result = await downloadOfflineQueuePdf(snapshot, {
+        locale,
+        staleDataNotice: t('offline.exportPdfStaleNote', { time: syncedTimeLabel }),
+        privacyNotice: t('offline.exportPdfPrivacyNote'),
+      });
+      setPdfFeedback({
+        kind: 'success',
+        message: t('offline.exportPdfSuccess', { fileName: result.fileName }),
+      });
+    } catch {
+      setPdfFeedback({
+        kind: 'error',
+        message: t('offline.exportPdfError'),
+      });
+    } finally {
+      setExportingPdf(false);
+    }
   };
 
   const activeTickets = snapshot
@@ -137,21 +166,62 @@ export default function OfflineDashboardPage() {
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={handleReconnect}
-            className="fx-focus inline-flex min-h-[42px] shrink-0 items-center justify-center gap-2 rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-ink)] px-4 py-2 text-xs font-bold text-[var(--fx-cream)] whitespace-nowrap hover:bg-[#2A2724]"
-          >
-            <RefreshCw className="h-3.5 w-3.5 text-[var(--fx-gold)]" aria-hidden="true" />
-            <span>
-              {isOnline ? t('offline.shellReturnDashboard') : t('offline.reconnecting')}
-            </span>
-          </button>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {state === 'ready' && snapshot && (
+              <button
+                type="button"
+                onClick={handleExportPdf}
+                disabled={exportingPdf}
+                aria-busy={exportingPdf}
+                aria-label={t('offline.exportPdf')}
+                data-testid="offline-export-pdf-btn"
+                className="fx-focus inline-flex min-h-[42px] shrink-0 items-center justify-center gap-2 rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-cream-card)] px-4 py-2 text-xs font-bold text-[var(--fx-ink)] whitespace-nowrap hover:bg-[var(--fx-cream)] disabled:opacity-60"
+              >
+                <FileDown className="h-3.5 w-3.5 text-[var(--fx-ink)]" aria-hidden="true" />
+                <span>{exportingPdf ? t('offline.exportingPdf') : t('offline.exportPdf')}</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={handleReconnect}
+              className="fx-focus inline-flex min-h-[42px] shrink-0 items-center justify-center gap-2 rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-ink)] px-4 py-2 text-xs font-bold text-[var(--fx-cream)] whitespace-nowrap hover:bg-[#2A2724]"
+            >
+              <RefreshCw className="h-3.5 w-3.5 text-[var(--fx-gold)]" aria-hidden="true" />
+              <span>
+                {isOnline ? t('offline.shellReturnDashboard') : t('offline.reconnecting')}
+              </span>
+            </button>
+          </div>
         </div>
 
-        <h1 className="mt-7 text-[26px] sm:text-[32px] font-extrabold tracking-[-0.03em] text-[var(--fx-ink)]">
-          {t('offline.shellHeading')}
-        </h1>
+        {pdfFeedback && (
+          <div
+            role={pdfFeedback.kind === 'error' ? 'alert' : 'status'}
+            aria-live="polite"
+            className={`mt-4 rounded-[10px] border px-4 py-3 text-xs font-semibold ${
+              pdfFeedback.kind === 'error'
+                ? 'border-red-900/40 bg-[#FFF5F4] text-[#6E1E19]'
+                : 'border-[var(--fx-ink)]/30 bg-[var(--fx-cream-card)] text-[var(--fx-ink)]'
+            }`}
+          >
+            <p>{pdfFeedback.message}</p>
+            <p className="mt-1 font-normal text-[var(--fx-ink-muted)]">
+              {t('offline.exportPdfPrivacyNote')}
+            </p>
+          </div>
+        )}
+
+        <div className="mt-7 flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between">
+          <h1 className="text-[26px] sm:text-[32px] font-extrabold tracking-[-0.03em] text-[var(--fx-ink)]">
+            {t('offline.shellHeading')}
+          </h1>
+          {state === 'ready' && snapshot && (
+            <p className="text-xs text-[var(--fx-ink-muted)] max-w-md">
+              {t('offline.exportPdfPrivacyNote')}
+            </p>
+          )}
+        </div>
 
         {state === 'unsupported' && (
           <section className="mt-6 rounded-[12px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-cream-card)] p-6 fx-editorial-shadow-xs">

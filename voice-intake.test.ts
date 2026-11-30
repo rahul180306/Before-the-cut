@@ -2067,6 +2067,39 @@ test('regression: quarter inch vs 1/4 raises zero false conflicts, unit mismatch
   assert.match(tamilQuestion.question, /[\u0B80-\u0BFF]/);
 });
 
+test('buildLiveIntakeSystemInstruction honors all 7 SupportedLanguage owner languages and spokenLanguageCode hints', async () => {
+  const { buildLiveIntakeSystemInstruction } = await import('./lib/gemini-live-server.ts');
+
+  const expectedLabels: Array<{ lang: 'ta' | 'hi' | 'te' | 'kn' | 'ml' | 'bn'; label: string }> = [
+    { lang: 'ta', label: 'Tamil' },
+    { lang: 'hi', label: 'Hindi' },
+    { lang: 'te', label: 'Telugu' },
+    { lang: 'kn', label: 'Kannada' },
+    { lang: 'ml', label: 'Malayalam' },
+    { lang: 'bn', label: 'Bengali' },
+  ];
+
+  for (const { lang, label } of expectedLabels) {
+    const prompt = buildLiveIntakeSystemInstruction({
+      ownerLanguage: lang,
+      spokenLanguageCode: `${lang}-IN`,
+    });
+    assert.match(
+      prompt,
+      new RegExp(`Keep spoken acknowledgements brief and natural in ${label}`),
+      `Expected live system instruction to honor ownerLanguage=${lang}`
+    );
+    assert.match(prompt, new RegExp(`\\(${lang}-IN\\)`));
+  }
+
+  const englishPrompt = buildLiveIntakeSystemInstruction({
+    ownerLanguage: 'en',
+    spokenLanguageCode: 'en-IN',
+  });
+  assert.match(englishPrompt, /Reply briefly in the same language the speaker just used/);
+});
+
+
 
 
 

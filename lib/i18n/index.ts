@@ -17,6 +17,11 @@ import {
 } from './locales.ts';
 import { MESSAGES_EN, type MessageDictionary, type MessageKey } from './messages-en.ts';
 import { MESSAGES_TA } from './messages-ta.ts';
+import { MESSAGES_HI } from './messages-hi.ts';
+import { MESSAGES_TE } from './messages-te.ts';
+import { MESSAGES_KN } from './messages-kn.ts';
+import { MESSAGES_ML } from './messages-ml.ts';
+import { MESSAGES_BN } from './messages-bn.ts';
 
 export type { AppLocale, LocaleMetadata, MessageDictionary, MessageKey };
 export {
@@ -38,6 +43,11 @@ export {
 export const DICTIONARIES: Record<AppLocale, MessageDictionary> = {
   'en-IN': MESSAGES_EN,
   'ta-IN': MESSAGES_TA,
+  'hi-IN': MESSAGES_HI,
+  'te-IN': MESSAGES_TE,
+  'kn-IN': MESSAGES_KN,
+  'ml-IN': MESSAGES_ML,
+  'bn-IN': MESSAGES_BN,
 };
 
 export function interpolateMessage(
@@ -71,21 +81,24 @@ export function translate(
   return interpolateMessage(template, params);
 }
 
+export interface LocaleAuditEntry {
+  missingKeys: string[];
+  extraKeys: string[];
+  mismatchedPlaceholders: Array<{ key: string; en: string[]; actual: string[] }>;
+}
+
 /**
- * Pure runtime audit helper used by unit tests to guarantee 100% key parity and matching placeholders.
+ * Pure runtime audit helper used by unit tests to guarantee 100% key parity
+ * and matching interpolation placeholders across every supported locale.
  */
 export function auditDictionaries(): {
   missingInTa: string[];
   extraInTa: string[];
   mismatchedPlaceholders: Array<{ key: string; en: string[]; ta: string[] }>;
+  byLocale: Record<Exclude<AppLocale, 'en-IN'>, LocaleAuditEntry>;
 } {
   const enKeys = Object.keys(MESSAGES_EN) as MessageKey[];
-  const taKeys = Object.keys(MESSAGES_TA) as MessageKey[];
   const enSet = new Set<string>(enKeys);
-  const taSet = new Set<string>(taKeys);
-
-  const missingInTa = enKeys.filter((k) => !taSet.has(k) || !MESSAGES_TA[k]?.trim());
-  const extraInTa = taKeys.filter((k) => !enSet.has(k));
 
   const extractPlaceholders = (text: string): string[] => {
     const found = new Set<string>();
@@ -95,14 +108,45 @@ export function auditDictionaries(): {
     return Array.from(found).sort();
   };
 
-  const mismatchedPlaceholders: Array<{ key: string; en: string[]; ta: string[] }> = [];
-  for (const key of enKeys) {
-    const enVars = extractPlaceholders(MESSAGES_EN[key] || '');
-    const taVars = extractPlaceholders(MESSAGES_TA[key] || '');
-    if (enVars.join(',') !== taVars.join(',')) {
-      mismatchedPlaceholders.push({ key, en: enVars, ta: taVars });
+  const nonEnLocales = SUPPORTED_LOCALES.filter(
+    (code): code is Exclude<AppLocale, 'en-IN'> => code !== 'en-IN'
+  );
+
+  const byLocale = {} as Record<Exclude<AppLocale, 'en-IN'>, LocaleAuditEntry>;
+
+  for (const code of nonEnLocales) {
+    const dict = DICTIONARIES[code];
+    const keys = Object.keys(dict) as MessageKey[];
+    const keySet = new Set<string>(keys);
+
+    const missingKeys = enKeys.filter((k) => !keySet.has(k) || !dict[k]?.trim());
+    const extraKeys = keys.filter((k) => !enSet.has(k));
+    const mismatched: Array<{ key: string; en: string[]; actual: string[] }> = [];
+
+    for (const key of enKeys) {
+      const enVars = extractPlaceholders(MESSAGES_EN[key] || '');
+      const actualVars = extractPlaceholders(dict[key] || '');
+      if (enVars.join(',') !== actualVars.join(',')) {
+        mismatched.push({ key, en: enVars, actual: actualVars });
+      }
     }
+
+    byLocale[code] = {
+      missingKeys,
+      extraKeys,
+      mismatchedPlaceholders: mismatched,
+    };
   }
 
-  return { missingInTa, extraInTa, mismatchedPlaceholders };
+  const taAudit = byLocale['ta-IN'];
+  return {
+    missingInTa: taAudit.missingKeys,
+    extraInTa: taAudit.extraKeys,
+    mismatchedPlaceholders: taAudit.mismatchedPlaceholders.map((m) => ({
+      key: m.key,
+      en: m.en,
+      ta: m.actual,
+    })),
+    byLocale,
+  };
 }

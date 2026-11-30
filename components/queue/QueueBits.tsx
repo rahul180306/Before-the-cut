@@ -6,16 +6,13 @@ import { animate, motion, useReducedMotion } from 'motion/react';
 /** Number that counts up from 0 when it first appears. */
 export function CountUp({ value }: { value: number }) {
   const reduce = useReducedMotion();
-  const [shown, setShown] = useState(reduce ? value : 0);
+  const [shown, setShown] = useState(0);
   useEffect(() => {
-    if (reduce) {
-      setShown(value);
-      return;
-    }
+    if (reduce) return;
     const c = animate(0, value, { duration: 0.9, ease: 'easeOut', onUpdate: (v) => setShown(Math.round(v)) });
     return () => c.stop();
   }, [value, reduce]);
-  return <>{shown}</>;
+  return <>{reduce ? value : shown}</>;
 }
 
 /** String + punched hole drawn above a hanging tag. */
@@ -125,14 +122,17 @@ export function BenchTape({
     .map((p) => ({ ...p, h: shopHours(p.pickupDeadline, timeZone) }))
     .sort((a, b) => a.h - b.h);
   // Alternate rows when tags sit close together so they never overlap.
-  let lastLeft = -100;
-  let row = 0;
-  const rows = placed.map((p) => {
-    const left = pct(p.h);
-    row = left - lastLeft < 7 ? (row + 1) % 2 : 0;
-    lastLeft = left;
-    return row;
-  });
+  const rows = placed.reduce<{ list: number[]; lastLeft: number; currentRow: number }>(
+    (acc, p) => {
+      const left = pct(p.h);
+      const nextRow = left - acc.lastLeft < 7 ? (acc.currentRow + 1) % 2 : 0;
+      acc.list.push(nextRow);
+      acc.lastLeft = left;
+      acc.currentRow = nextRow;
+      return acc;
+    },
+    { list: [], lastLeft: -100, currentRow: 0 }
+  ).list;
 
   const byHour = new Map<number, number>();
   placed.forEach((p) => byHour.set(Math.floor(p.h), (byHour.get(Math.floor(p.h)) ?? 0) + 1));

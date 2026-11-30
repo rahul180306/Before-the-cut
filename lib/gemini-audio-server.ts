@@ -7,11 +7,7 @@ import {
   type SarvamSttLanguageCode,
 } from './voice-intake.ts';
 
-export const GEMINI_TTS_MODEL = 'gemini-3.8-flash-tts';
 export const GEMINI_TRANSCRIBE_MODEL = 'gemini-3.5-transcribe';
-
-export const GEMINI_TTS_MAX_CHARS = 500;
-export const GEMINI_TTS_TIMEOUT_MS = 16_000;
 export const GEMINI_TRANSCRIBE_TIMEOUT_MS = 14_000;
 
 const TAILORING_CUSTOM_VOCABULARY = [
@@ -232,104 +228,6 @@ export function buildWavFromPcm16Mono(pcmBuffer: Buffer, sampleRate: number): Bu
   header.write('data', 36, 'ascii');
   header.writeUInt32LE(dataSize, 40);
   return Buffer.concat([header, pcmBuffer]);
-}
-
-/**
- * Synthesizes spoken audio using Google's `gemini-3.8-flash-tts` model.
- * Unary output is a complete 24kHz mono 16-bit WAV file (`audio/wav`).
- */
-export async function synthesizeGeminiTts(params: {
-  text: string;
-  voiceName?: 'Kore' | 'Puck' | 'Charon' | 'Fenrir' | 'Zephyr';
-  timeoutMs?: number;
-  apiKey?: string;
-  generateContentImpl?: (args: unknown) => Promise<{
-    candidates?: Array<{
-      content?: { parts?: Array<{ inlineData?: { data?: string; mimeType?: string } }> };
-    }>;
-  }>;
-}): Promise<{
-  audioBuffer: Buffer;
-  mimeType: 'audio/wav';
-  byteLength: number;
-  model: typeof GEMINI_TTS_MODEL;
-}> {
-  const cleanText = params.text.trim();
-  if (!cleanText) {
-    throw new GeminiAudioUpstreamError(400, 'Text is required for audio playback.', 'EMPTY_TEXT');
-  }
-  if (cleanText.length > GEMINI_TTS_MAX_CHARS) {
-    throw new GeminiAudioUpstreamError(
-      400,
-      `Audio playback is limited to ${GEMINI_TTS_MAX_CHARS} characters at a time.`,
-      'TEXT_TOO_LONG'
-    );
-  }
-
-  const timeoutMs = Math.max(2_000, params.timeoutMs ?? GEMINI_TTS_TIMEOUT_MS);
-  const voiceName = params.voiceName ?? 'Kore';
-
-  const invoke = async () => {
-    const requestPayload = {
-      model: GEMINI_TTS_MODEL,
-      contents: [{ role: 'user', parts: [{ text: cleanText }] }],
-      config: {
-        responseModalities: ['AUDIO'],
-        speechConfig: {
-          voiceConfig: {
-            prebuiltVoiceConfig: { voiceName },
-          },
-        },
-      },
-    };
-
-    if (params.generateContentImpl) {
-      return params.generateContentImpl(requestPayload);
-    }
-
-    const apiKey = getGeminiApiKey(params.apiKey);
-    const ai = createGeminiClient(apiKey);
-    return ai.models.generateContent(requestPayload);
-  };
-
-  let response: Awaited<ReturnType<typeof invoke>>;
-  try {
-    response = await runWithSingleTransientRetry(() =>
-      withTimeout(invoke(), timeoutMs, 'Speech playback timed out. Please try again.')
-    );
-  } catch (err) {
-    if (err instanceof GeminiAudioConfigError) throw err;
-    throw mapGeminiSdkError(err, 'Gemini speech playback');
-  }
-
-  const inlineData = response.candidates?.[0]?.content?.parts?.[0]?.inlineData;
-  if (!inlineData?.data) {
-    throw new GeminiAudioUpstreamError(
-      502,
-      'Speech model returned no audio data. Please try again.',
-      'GEMINI_EMPTY_AUDIO'
-    );
-  }
-
-  const rawBuf = Buffer.from(inlineData.data, 'base64');
-  if (rawBuf.length < 44) {
-    throw new GeminiAudioUpstreamError(
-      502,
-      'Speech model returned an incomplete audio clip.',
-      'GEMINI_INVALID_AUDIO'
-    );
-  }
-
-  // Unary gemini-3.8-flash-tts returns complete WAV (RIFF header). If raw L16 PCM ever arrives, wrap it cleanly.
-  const meta = parseWavMetadata(rawBuf);
-  const audioBuffer = meta.isValidWav ? rawBuf : buildWavFromPcm16Mono(rawBuf, 24000);
-
-  return {
-    audioBuffer,
-    mimeType: 'audio/wav',
-    byteLength: audioBuffer.length,
-    model: GEMINI_TTS_MODEL,
-  };
 }
 
 /**

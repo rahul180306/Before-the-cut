@@ -50,8 +50,12 @@ export function VoiceIllustration() {
 
   const [index, setIndex] = useState(0);
   const [paused, setPaused] = useState(false);
-  const [listener, setListener] = useState<Listener>(SPEAKERS[1]);
+  const [rawListener, setListener] = useState<Listener>(SPEAKERS[1]);
   const active = SPEAKERS[index] ?? SPEAKERS[0];
+  const listener: Listener =
+    rawListener.id === active.id
+      ? (LISTENERS.find((l) => l.id !== active.id) ?? ENGLISH_MEANING)
+      : rawListener;
 
   const shuffleListener = useCallback(() => {
     setListener((current) => pickListener(active.id, current.id));
@@ -68,10 +72,6 @@ export function VoiceIllustration() {
     const t = setInterval(shuffleListener, 4700);
     return () => clearInterval(t);
   }, [paused, shuffleListener]);
-
-  useEffect(() => {
-    setListener((current) => (current.id === active.id ? pickListener(active.id) : current));
-  }, [active.id]);
 
   const captionPrefix = t('landing.voiceUnderstoodPrefix');
 

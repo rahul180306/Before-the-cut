@@ -1216,7 +1216,7 @@ export async function reopenTicket(
   }
 }
 
-/** Permanently removes a ticket with its revisions and conversation turns. */
+/** Permanently removes a ticket with its revisions, conversation turns, and assistant chat history. */
 export async function deleteTicket(
   mode: StorageMode,
   shopId: string,
@@ -1232,6 +1232,13 @@ export async function deleteTicket(
       delete state.ticketOrigins[ticketId];
     }
     writePreviewState(state);
+    if (typeof window !== 'undefined' && window.localStorage) {
+      try {
+        window.localStorage.removeItem(`btc_luna_guest_chat_v1:${shopId}:${ticketId}`);
+      } catch {
+        // Ignore storage removal errors
+      }
+    }
     return;
   }
 
@@ -1239,15 +1246,24 @@ export async function deleteTicket(
   if (!services) throw new Error('Firebase services are not configured.');
   const ticketPath = `shops/${shopId}/tickets/${ticketId}`;
   try {
-    const [revSnap, turnSnap] = await Promise.all([
+    const [revSnap, turnSnap, chatSnap] = await Promise.all([
       getDocs(collection(services.db, 'shops', shopId, 'tickets', ticketId, 'revisions')),
       getDocs(collection(services.db, 'shops', shopId, 'tickets', ticketId, 'turns')),
+      getDocs(collection(services.db, 'shops', shopId, 'tickets', ticketId, 'assistantMessages')),
     ]);
     const batch = writeBatch(services.db);
     revSnap.forEach((d) => batch.delete(d.ref));
     turnSnap.forEach((d) => batch.delete(d.ref));
+    chatSnap.forEach((d) => batch.delete(d.ref));
     batch.delete(doc(services.db, 'shops', shopId, 'tickets', ticketId));
     await batch.commit();
+    if (typeof window !== 'undefined' && window.localStorage) {
+      try {
+        window.localStorage.removeItem(`btc_luna_owner_chat_v1:${shopId}:${ticketId}`);
+      } catch {
+        // Ignore storage removal errors
+      }
+    }
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, ticketPath);
   }
@@ -1751,6 +1767,13 @@ function removeGuestTicket(ticketId: string): void {
     delete state.ticketOrigins[ticketId];
   }
   writePreviewState(state);
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.removeItem(`btc_luna_guest_chat_v1:preview-shop-owner:${ticketId}`);
+    } catch {
+      // Ignore storage access errors
+    }
+  }
 }
 
 /**

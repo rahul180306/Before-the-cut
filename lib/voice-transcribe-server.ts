@@ -30,6 +30,41 @@ export function isValidVoiceSttProviderChoice(raw: unknown): raw is VoiceSttProv
   return VALID_PROVIDER_CHOICES.has(raw.trim().toLowerCase() as VoiceSttProviderChoice);
 }
 
+export function assertValidVoiceSttProviderChoice(params?: {
+  requestProvider?: unknown;
+  envProvider?: string | undefined;
+}): {
+  choice: VoiceSttProviderChoice;
+  source: 'request' | 'env' | 'default';
+} {
+  if (typeof params?.requestProvider === 'string' && params.requestProvider.trim()) {
+    const cleanReq = params.requestProvider.trim().toLowerCase() as VoiceSttProviderChoice;
+    if (VALID_PROVIDER_CHOICES.has(cleanReq)) {
+      return { choice: cleanReq, source: 'request' };
+    }
+    throw new TranscriptionConfigError(
+      'Unsupported speech recognition provider. Choose auto, gemini, sarvam, or groq.',
+      'INVALID_STT_PROVIDER',
+      400
+    );
+  }
+
+  const rawEnv =
+    params && 'envProvider' in params ? params.envProvider : process.env.VOICE_STT_PROVIDER;
+  const cleanEnv = (rawEnv ?? '').trim().toLowerCase();
+  if (!cleanEnv) {
+    return { choice: 'auto', source: 'default' };
+  }
+  if (VALID_PROVIDER_CHOICES.has(cleanEnv as VoiceSttProviderChoice)) {
+    return { choice: cleanEnv as VoiceSttProviderChoice, source: 'env' };
+  }
+  throw new TranscriptionConfigError(
+    'Invalid VOICE_STT_PROVIDER server configuration. Leave VOICE_STT_PROVIDER unset for automatic mode or set it to auto, gemini, sarvam, or groq.',
+    'INVALID_STT_PROVIDER_CONFIG',
+    503
+  );
+}
+
 export function resolveVoiceSttProviderChoice(params?: {
   requestProvider?: unknown;
   envProvider?: string | undefined;
@@ -58,7 +93,6 @@ export function resolveVoiceSttProviderChoice(params?: {
       invalidEnvValue: false,
     };
   }
-  // Invalid optional env value: safely default to 'auto' without failing requests or leaking secrets.
   return { choice: 'auto', source: 'default', invalidEnvValue: true };
 }
 
@@ -91,14 +125,18 @@ const GROQ_ISO_LANGUAGE_MAP: Record<Exclude<SarvamSttLanguageCode, 'unknown'>, s
 };
 
 export class TranscriptionConfigError extends Error {
-  readonly status = 503;
-  readonly code = 'TRANSCRIPTION_NOT_CONFIGURED';
+  readonly status: number;
+  readonly code: string;
 
   constructor(
-    message = 'Voice transcription is not configured yet on this server. You can continue typing, pasting, or dictating manually below.'
+    message = 'Voice transcription is not configured yet on this server. You can continue typing, pasting, or dictating manually below.',
+    code = 'TRANSCRIPTION_NOT_CONFIGURED',
+    status = 503
   ) {
     super(message);
     this.name = 'TranscriptionConfigError';
+    this.code = code;
+    this.status = status;
   }
 }
 
@@ -319,11 +357,19 @@ export async function transcribeAudioWithFallback(params: {
   geminiApiKey?: string;
   groqApiKey?: string;
   geminiTranscribeImpl?: typeof transcribeAudioWithGemini;
+  sarvamTranscribeImpl?: typeof transcribeAudioWithSarvam;
+  groqTranscribeImpl?: typeof transcribeAudioWithGroq;
 }): Promise<{
   transcript: string;
   detectedLanguageCode: string;
   provider: ResolvedVoiceSttProvider;
 }> {
+  // Validate explicit request override or optional VOICE_STT_PROVIDER BEFORE any upstream call
+  const { choice: preferred } = assertValidVoiceSttProviderChoice({
+    requestProvider: params.preferredProvider,
+    ...('envProvider' in params ? { envProvider: params.envProvider } : {}),
+  });
+
   const sarvamKey = (
     params.sarvamApiKey !== undefined ? params.sarvamApiKey : process.env.SARVAM_API_KEY
   )?.trim();
@@ -348,11 +394,6 @@ export async function transcribeAudioWithFallback(params: {
     );
   }
 
-  const preferred =
-    params.preferredProvider ??
-    resolveVoiceSttProviderChoice(
-      'envProvider' in params ? { envProvider: params.envProvider } : undefined
-    ).choice;
   const ordered = resolveProviderOrder(preferred).filter((p) => {
     if (p === 'sarvam') return hasSarvam;
     if (p === 'gemini') return hasGemini;
@@ -393,7 +434,8 @@ export async function transcribeAudioWithFallback(params: {
 
     try {
       if (providerKey === 'sarvam' && sarvamKey) {
-        const res = await transcribeAudioWithSarvam({
+        const sarvamFn = params.sarvamTranscribeImpl ?? transcribeAudioWithSarvam;
+        const res = await sarvamFn({
           audioBuffer: params.audioBuffer,
           mimeType: params.mimeType,
           fileName: safeFileName,
@@ -432,7 +474,8 @@ export async function transcribeAudioWithFallback(params: {
         lastError = emptyErr;
         noSpeechErrors.push(toTranscriptionUpstreamError(emptyErr));
       } else if (providerKey === 'groq' && groqKey) {
-        const res = await transcribeAudioWithGroq({
+        const groqFn = params.groqTranscribeImpl ?? transcribeAudioWithGroq;
+        const res = await groqFn({
           audioBuffer: params.audioBuffer,
           mimeType: params.mimeType,
           fileName: safeFileName,

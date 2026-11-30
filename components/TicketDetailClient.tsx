@@ -84,6 +84,16 @@ function revisionStatusStyle(status: RevisionStatus): string {
   }
 }
 
+function formatRevisionStatusLabel(
+  status: RevisionStatus,
+  locale: Parameters<typeof formatTicketStatusLabel>[1],
+  t: (key: 'ticketDetail.revStatusConfirmed' | 'ticketDetail.revStatusSuperseded') => string
+): string {
+  if (status === 'Confirmed') return t('ticketDetail.revStatusConfirmed');
+  if (status === 'Superseded') return t('ticketDetail.revStatusSuperseded');
+  return formatTicketStatusLabel(status, locale);
+}
+
 function TicketDetailInner({ ticketId }: { ticketId: string }) {
   const router = useRouter();
   const { shop, storageMode, isGuest } = useAuth();
@@ -328,12 +338,15 @@ function TicketDetailInner({ ticketId }: { ticketId: string }) {
 
     const summary = `${fields.garment} · ${fields.alteration} · ${fields.measurement} ${fields.unit} · ${fields.method}`.trim();
 
+    const ownerLang = shop.defaultOwnerLanguage || ticket.ownerLanguage || 'en';
+    const customerLang = shop.defaultCustomerLanguage || ticket.customerLanguage || ownerLang;
+
     try {
       const updated = await addTicketRevision(storageMode, shop.shopId, ticket.ticketId, {
-        ownerLanguage: 'en',
-        customerLanguage: 'en',
-        spokenLanguage: 'en',
-        translatedLanguage: 'en',
+        ownerLanguage: ownerLang,
+        customerLanguage: customerLang,
+        spokenLanguage: ownerLang,
+        translatedLanguage: ownerLang,
         originalTranscript: summary,
         translatedText: summary,
         fields,
@@ -520,7 +533,7 @@ export function TicketDetailView({
   const mutationsDisabled = actionBusy !== null || isOfflineReadOnly;
 
   return (
-    <div className="mx-auto max-w-[1160px] px-4 py-8 pb-20 sm:px-8 sm:py-10 lg:px-12 space-y-7">
+    <div className="mx-auto max-w-[1160px] px-4 py-8 pb-28 sm:px-8 sm:py-10 lg:px-12 space-y-7">
       {isOfflineReadOnly && (
         <div
           role="status"
@@ -581,14 +594,15 @@ export function TicketDetailView({
               {formatTicketStatusLabel(ticket.status, locale)}
             </span>
             <span className="text-xs font-semibold tabular-nums text-[var(--fx-ink-muted)]">
-              Viewing Rev #{viewedRevisionNumber}
+              {t('ticketDetail.viewingRev', { rev: viewedRevisionNumber })}
             </span>
           </div>
-          <h1 className="mt-2 text-[26px] sm:text-[34px] font-extrabold tracking-[-0.03em] leading-[1.1] text-[var(--fx-ink)]">
+          <h1 className="mt-2 text-[26px] sm:text-[34px] font-extrabold tracking-[-0.03em] leading-[1.15] text-[var(--fx-ink)]">
             {ticket.garment}
           </h1>
           <p className="mt-1 text-sm text-[var(--fx-ink-muted)]">
-            Customer reference: <strong className="text-[var(--fx-ink)]">{referenceLabel}</strong>
+            {t('ticketDetail.customerReferenceLabel')}{' '}
+            <strong className="text-[var(--fx-ink)]">{referenceLabel}</strong>
           </p>
         </div>
 
@@ -601,7 +615,11 @@ export function TicketDetailView({
               className="fx-focus inline-flex items-center gap-2 rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-cream-card)] px-4 py-2.5 text-sm font-bold text-[var(--fx-ink)] whitespace-nowrap hover:bg-[var(--fx-lilac)] disabled:opacity-55"
             >
               <Pencil className="h-4 w-4" aria-hidden="true" />
-              <span>{correcting ? 'Close correction form' : 'Add correction'}</span>
+              <span>
+                {correcting
+                  ? t('ticketDetail.closeCorrectionForm')
+                  : t('ticketDetail.addCorrection')}
+              </span>
             </button>
           )}
 
@@ -617,7 +635,7 @@ export function TicketDetailView({
               ) : (
                 <TailorShears className="h-4 w-11 text-[var(--fx-gold)]" />
               )}
-              <span>Confirm Revision #{viewedRevisionNumber}</span>
+              <span>{t('ticketDetail.confirmRevision', { rev: viewedRevisionNumber })}</span>
             </button>
           )}
 
@@ -633,7 +651,7 @@ export function TicketDetailView({
               ) : (
                 <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
               )}
-              <span>Mark completed</span>
+              <span>{t('ticketDetail.markCompleted')}</span>
             </button>
           )}
 
@@ -649,7 +667,7 @@ export function TicketDetailView({
               ) : (
                 <RotateCcw className="h-4 w-4" aria-hidden="true" />
               )}
-              <span>Reopen ticket</span>
+              <span>{t('ticketDetail.reopenTicket')}</span>
             </button>
           )}
 
@@ -685,7 +703,7 @@ export function TicketDetailView({
         >
           <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-red-700" aria-hidden="true" />
           <div className="space-y-1">
-            <p className="font-extrabold">Stale confirmation rejected</p>
+            <p className="font-extrabold">{t('ticketDetail.staleRejectedTitle')}</p>
             <p className="leading-relaxed">{staleConflictMessage}</p>
           </div>
         </div>
@@ -717,7 +735,7 @@ export function TicketDetailView({
         >
           <div className="flex flex-wrap items-center justify-between gap-2 border-b-[1.5px] border-[var(--fx-ink)] bg-[var(--fx-lilac)] px-5 py-3">
             <h2 id="comparison-heading" className="text-sm font-extrabold text-[var(--fx-ink)]">
-              Previous vs. current instruction
+              {t('ticketDetail.comparisonHeading')}
             </h2>
             <span className="text-xs font-semibold tabular-nums text-[var(--fx-ink)]/80">
               Rev #{previousRevision.revisionNumber} → Rev #{currentRevision.revisionNumber}
@@ -731,21 +749,23 @@ export function TicketDetailView({
             <div className={`relative rounded-[10px] border-[1.5px] border-dashed border-[var(--fx-ink)]/40 p-5 opacity-80 [clip-path:polygon(0_0,96%_0,100%_8%,100%_100%,4%_100%,0_92%)] ${FADED_SWATCH}`}>
               <div className="flex items-center justify-between gap-2">
                 <p className="text-xs font-bold text-[var(--fx-ink-muted)]">
-                  Previous · Rev #{previousRevision.revisionNumber}
+                  {t('ticketDetail.previousRev', { rev: previousRevision.revisionNumber })}
                 </p>
                 <span
                   className={`rounded-[5px] border px-2 py-0.5 text-[11px] font-bold ${revisionStatusStyle(
                     previousRevision.status
                   )}`}
                 >
-                  {previousRevision.status}
+                  {formatRevisionStatusLabel(previousRevision.status, locale, t)}
                 </span>
               </div>
               <p className="mt-2.5 text-[15px] font-semibold leading-relaxed text-[var(--fx-ink-muted)] line-through decoration-dashed decoration-2 decoration-[var(--fx-silk)]">
                 {previousRevision.instructionSummary}
               </p>
               <p className="mt-2 text-xs tabular-nums text-[var(--fx-ink-muted)]">
-                Captured: {formatLocaleDateTime(previousRevision.instructionAt, locale, shop.timezone)}
+                {t('ticketDetail.capturedAt', {
+                  time: formatLocaleDateTime(previousRevision.instructionAt, locale, shop.timezone),
+                })}
               </p>
             </div>
 
@@ -753,21 +773,23 @@ export function TicketDetailView({
               <span aria-hidden="true" className="pointer-events-none absolute inset-1.5 rounded-[7px] border border-dashed border-[var(--fx-gold)]" />
               <div className="relative flex items-center justify-between gap-2">
                 <p className="text-xs font-bold text-[var(--fx-ink)]">
-                  Current · Rev #{currentRevision.revisionNumber}
+                  {t('ticketDetail.currentRev', { rev: currentRevision.revisionNumber })}
                 </p>
                 <span
                   className={`rounded-[5px] border px-2 py-0.5 text-[11px] font-bold ${revisionStatusStyle(
                     currentRevision.status
                   )}`}
                 >
-                  {currentRevision.status}
+                  {formatRevisionStatusLabel(currentRevision.status, locale, t)}
                 </span>
               </div>
               <p className="mt-2.5 text-[16px] font-extrabold leading-relaxed text-[var(--fx-ink)]">
                 {currentRevision.instructionSummary}
               </p>
               <p className="mt-2 text-xs tabular-nums text-[var(--fx-ink-muted)]">
-                Captured: {formatLocaleDateTime(currentRevision.instructionAt, locale, shop.timezone)}
+                {t('ticketDetail.capturedAt', {
+                  time: formatLocaleDateTime(currentRevision.instructionAt, locale, shop.timezone),
+                })}
               </p>
             </div>
           </div>
@@ -775,7 +797,7 @@ export function TicketDetailView({
           {currentRevision.changes.length > 0 && (
             <div className="border-t border-[var(--fx-ink-line)] bg-[var(--fx-cream)]/40 px-5 py-3.5">
               <p className="text-xs font-bold text-[var(--fx-ink-muted)] mb-2">
-                Changed details
+                {t('ticketDetail.changedDetails')}
               </p>
               <ul className="space-y-1.5 text-sm">
                 {currentRevision.changes.map((change) => (
@@ -802,10 +824,10 @@ export function TicketDetailView({
         >
           <div className="border-b border-[var(--fx-ink-line)] pb-4">
             <h2 id="correction-form-heading" className="text-lg font-extrabold text-[var(--fx-ink)]">
-              Save correction (creates Revision #{ticket.latestRevisionNumber + 1})
+              {t('ticketDetail.saveCorrectionHeading', { rev: ticket.latestRevisionNumber + 1 })}
             </h2>
             <p className="mt-1 text-xs sm:text-sm text-[var(--fx-ink-muted)]">
-              Saving keeps Revision #{ticket.latestRevisionNumber} in history and atomically invalidates any earlier approval until the new revision is confirmed.
+              {t('ticketDetail.saveCorrectionHint', { rev: ticket.latestRevisionNumber })}
             </p>
           </div>
 
@@ -813,7 +835,7 @@ export function TicketDetailView({
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div>
                 <label htmlFor="corr-garment" className="block text-xs font-bold text-[var(--fx-ink)]">
-                  Garment
+                  {t('ticketDetail.fieldGarment')}
                 </label>
                 <input
                   id="corr-garment"
@@ -828,7 +850,7 @@ export function TicketDetailView({
 
               <div>
                 <label htmlFor="corr-alteration" className="block text-xs font-bold text-[var(--fx-ink)]">
-                  Alteration
+                  {t('ticketDetail.fieldAlteration')}
                 </label>
                 <input
                   id="corr-alteration"
@@ -845,7 +867,7 @@ export function TicketDetailView({
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
               <div>
                 <label htmlFor="corr-amount" className="block text-xs font-bold text-[var(--fx-ink)]">
-                  Amount
+                  {t('ticketDetail.fieldAmount')}
                 </label>
                 <input
                   id="corr-amount"
@@ -860,7 +882,7 @@ export function TicketDetailView({
 
               <div>
                 <label htmlFor="corr-unit" className="block text-xs font-bold text-[var(--fx-ink)]">
-                  Unit
+                  {t('ticketDetail.fieldUnit')}
                 </label>
                 <input
                   id="corr-unit"
@@ -874,7 +896,7 @@ export function TicketDetailView({
 
               <div>
                 <label htmlFor="corr-pickup" className="block text-xs font-bold text-[var(--fx-ink)]">
-                  Pickup deadline (optional)
+                  {t('ticketDetail.fieldPickupOptional')}
                 </label>
                 <input
                   id="corr-pickup"
@@ -889,7 +911,7 @@ export function TicketDetailView({
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div>
                 <label htmlFor="corr-method" className="block text-xs font-bold text-[var(--fx-ink)]">
-                  Method / finish
+                  {t('ticketDetail.fieldMethod')}
                 </label>
                 <input
                   id="corr-method"
@@ -904,7 +926,7 @@ export function TicketDetailView({
 
               <div>
                 <label htmlFor="corr-notes" className="block text-xs font-bold text-[var(--fx-ink)]">
-                  Notes (optional)
+                  {t('ticketDetail.fieldNotesOptional')}
                 </label>
                 <input
                   id="corr-notes"
@@ -923,7 +945,7 @@ export function TicketDetailView({
                 onClick={onCancelCorrecting}
                 className="fx-focus rounded-[8px] border-[1.5px] border-[var(--fx-ink)] bg-transparent px-4 py-2 text-sm font-semibold text-[var(--fx-ink)]"
               >
-                Cancel
+                {t('common.cancel')}
               </button>
               <button
                 type="submit"
@@ -933,7 +955,7 @@ export function TicketDetailView({
                 {actionBusy === 'correct' && (
                   <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
                 )}
-                <span>Save Revision #{ticket.latestRevisionNumber + 1}</span>
+                <span>{t('ticketDetail.saveRevision', { rev: ticket.latestRevisionNumber + 1 })}</span>
               </button>
             </div>
           </form>
@@ -949,12 +971,12 @@ export function TicketDetailView({
         <div className="p-5 sm:p-7 space-y-5">
           <div className="flex flex-wrap items-baseline justify-between gap-2">
             <h2 id="current-details-heading" className="text-base font-extrabold text-[var(--fx-ink)]">
-              Current instruction (Rev #{ticket.latestRevisionNumber})
+              {t('ticketDetail.currentInstructionHeading', { rev: ticket.latestRevisionNumber })}
             </h2>
             <span className="text-xs font-semibold text-[var(--fx-ink-muted)]">
               {isConfirmedAtViewed
-                ? `Confirmed on Rev #${ticket.confirmedRevisionNumber}`
-                : 'Not yet confirmed'}
+                ? t('ticketDetail.confirmedOnRev', { rev: ticket.confirmedRevisionNumber ?? ticket.latestRevisionNumber })
+                : t('ticketDetail.notYetConfirmed')}
             </span>
           </div>
 
@@ -964,19 +986,25 @@ export function TicketDetailView({
 
           <dl className="grid grid-cols-1 gap-4 border-t border-[var(--fx-ink-line)] pt-5 sm:grid-cols-2 lg:grid-cols-4 text-sm">
             <div>
-              <dt className="text-xs font-semibold text-[var(--fx-ink-muted)]">Garment</dt>
+              <dt className="text-xs font-semibold text-[var(--fx-ink-muted)]">
+                {t('ticketDetail.fieldGarment')}
+              </dt>
               <dd className="mt-1 font-bold text-[var(--fx-ink)]">
                 {ticket.latestFields.garment || ticket.garment}
               </dd>
             </div>
             <div>
-              <dt className="text-xs font-semibold text-[var(--fx-ink-muted)]">Alteration</dt>
+              <dt className="text-xs font-semibold text-[var(--fx-ink-muted)]">
+                {t('ticketDetail.fieldAlteration')}
+              </dt>
               <dd className="mt-1 font-bold text-[var(--fx-ink)]">
                 {ticket.latestFields.alteration || '—'}
               </dd>
             </div>
             <div>
-              <dt className="text-xs font-semibold text-[var(--fx-ink-muted)]">Amount &amp; unit</dt>
+              <dt className="text-xs font-semibold text-[var(--fx-ink-muted)]">
+                {t('ticketDetail.fieldAmountUnit')}
+              </dt>
               <dd className="mt-1 font-bold text-[var(--fx-ink)]">
                 {[ticket.latestFields.measurement, ticket.latestFields.unit]
                   .filter(Boolean)
@@ -984,7 +1012,9 @@ export function TicketDetailView({
               </dd>
             </div>
             <div>
-              <dt className="text-xs font-semibold text-[var(--fx-ink-muted)]">Method / finish</dt>
+              <dt className="text-xs font-semibold text-[var(--fx-ink-muted)]">
+                {t('ticketDetail.fieldMethod')}
+              </dt>
               <dd className="mt-1 font-bold text-[var(--fx-ink)]">
                 {ticket.latestFields.method || '—'}
               </dd>
@@ -993,7 +1023,9 @@ export function TicketDetailView({
 
           {ticket.latestFields.notes && (
             <div className="border-t border-[var(--fx-ink-line)] pt-4 text-sm">
-              <span className="text-xs font-semibold text-[var(--fx-ink-muted)]">Notes: </span>
+              <span className="text-xs font-semibold text-[var(--fx-ink-muted)]">
+                {t('ticketDetail.notesPrefix')}{' '}
+              </span>
               <span className="font-medium text-[var(--fx-ink)]">{ticket.latestFields.notes}</span>
             </div>
           )}
@@ -1028,7 +1060,7 @@ export function TicketDetailView({
         <div className="flex items-center gap-2">
           <History className="h-4 w-4 text-[var(--fx-ink)]" aria-hidden="true" />
           <h2 id="history-heading" className="text-base font-extrabold text-[var(--fx-ink)]">
-            Revision history ({revisions.length})
+            {t('ticketDetail.revisionHistoryHeading', { count: revisions.length })}
           </h2>
         </div>
 
@@ -1065,11 +1097,13 @@ export function TicketDetailView({
                       rev.status
                     )}`}
                   >
-                    {rev.status}
+                    {formatRevisionStatusLabel(rev.status, locale, t)}
                   </span>
                 </div>
                 <span className="text-xs tabular-nums text-[var(--fx-ink-muted)]">
-                  Captured {formatLocaleDateTime(rev.instructionAt, locale, shop.timezone)}
+                  {t('ticketDetail.capturedAt', {
+                    time: formatLocaleDateTime(rev.instructionAt, locale, shop.timezone),
+                  })}
                 </span>
               </div>
 
@@ -1079,7 +1113,9 @@ export function TicketDetailView({
 
               {rev.confirmedAt && (
                 <p className="mt-1.5 text-xs tabular-nums text-[var(--fx-ink-muted)]">
-                  Previously confirmed at {formatLocaleDateTime(rev.confirmedAt, locale, shop.timezone)}
+                  {t('ticketDetail.previouslyConfirmedAt', {
+                    time: formatLocaleDateTime(rev.confirmedAt, locale, shop.timezone),
+                  })}
                 </p>
               )}
             </motion.li>

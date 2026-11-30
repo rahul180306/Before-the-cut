@@ -232,6 +232,42 @@ service cloud.firestore {
         && data.createdAt is string && data.createdAt.size() <= 64;
     }
 
+    function isValidAssistantMessage(data, shopId, ticketId, messageId) {
+      return data.keys().hasAll([
+          'messageId',
+          'ticketId',
+          'shopId',
+          'role',
+          'text',
+          'sequence',
+          'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'messageId',
+          'ticketId',
+          'shopId',
+          'role',
+          'text',
+          'provenance',
+          'notice',
+          'ticketNumber',
+          'revisionNumber',
+          'sequence',
+          'createdAt'
+        ])
+        && data.messageId is string && data.messageId == messageId && isValidId(data.messageId)
+        && data.ticketId is string && data.ticketId == ticketId && isValidId(data.ticketId)
+        && data.shopId is string && data.shopId == shopId && isValidId(data.shopId)
+        && (data.role == 'user' || data.role == 'assistant')
+        && data.text is string && data.text.size() >= 1 && data.text.size() <= 4000
+        && (!('provenance' in data) || (data.provenance is string && data.provenance.size() <= 300))
+        && (!('notice' in data) || (data.notice is string && data.notice.size() <= 400))
+        && (!('ticketNumber' in data) || (data.ticketNumber is string && data.ticketNumber.size() <= 32))
+        && (!('revisionNumber' in data) || (data.revisionNumber is int && data.revisionNumber >= 0 && data.revisionNumber <= 1000))
+        && data.sequence is int && data.sequence >= 1 && data.sequence <= 1000000
+        && data.createdAt is string && data.createdAt.size() >= 1 && data.createdAt.size() <= 64;
+    }
+
     match /shops/{shopId} {
       allow get: if isShopOwner(shopId);
       allow list: if false;
@@ -340,6 +376,17 @@ service cloud.firestore {
             && isValidTurn(request.resource.data, shopId, ticketId, turnId);
           allow update: if false;
           allow delete: if isShopOwner(shopId) && isValidId(ticketId) && isValidId(turnId);
+        }
+
+        match /assistantMessages/{messageId} {
+          allow get: if isShopOwner(shopId) && isValidId(ticketId) && isValidId(messageId);
+          allow list: if isShopOwner(shopId) && isValidId(ticketId);
+          allow create: if isShopOwner(shopId)
+            && isValidId(ticketId)
+            && isValidId(messageId)
+            && isValidAssistantMessage(request.resource.data, shopId, ticketId, messageId);
+          allow update: if false;
+          allow delete: if isShopOwner(shopId) && isValidId(ticketId) && isValidId(messageId);
         }
       }
     }

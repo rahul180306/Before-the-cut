@@ -1,0 +1,31 @@
+services:
+  before-the-cut:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: before-the-cut:latest
+    ports:
+      - "${PORT:-3000}:3000"
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      HOSTNAME: "0.0.0.0"
+      APP_URL: "${APP_URL:-http://localhost:3000}"
+      EXPLABS_API_KEY: "${EXPLABS_API_KEY:-}"
+      GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
+      SARVAM_API_KEY: "${SARVAM_API_KEY:-}"
+      GROQ_API_KEY: "${GROQ_API_KEY:-}"
+      VOICE_STT_PROVIDER: "${VOICE_STT_PROVIDER:-}"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3000/').then((r)=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    restart: unless-stopped
